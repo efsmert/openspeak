@@ -1,0 +1,44 @@
+# OpenSpeak
+
+Hold **fn** anywhere on macOS, speak, and let go: the text is typed wherever your cursor is (text fields, editors, terminals, browsers).
+
+A small pill at the bottom of the screen shows what's happening:
+
+| Pill | Meaning |
+| --- | --- |
+| pulsing white dot, flat dots | fn is down, mic is starting. Wait. |
+| **red dot**, moving waveform | mic is live. Talk. Your words show up next to the waveform. |
+| spinner | you let go; the final text is being inserted |
+| yellow ! | something needs attention (usually a permission) |
+
+Pressing another key while holding fn (fn+arrow, fn+F-keys, etc.) cancels dictation, so fn shortcuts still work. A tap shorter than 0.3 s with no speech is ignored.
+
+## Build & install
+
+Requires macOS 26+ and Xcode (or Xcode-beta) in /Applications. SpeechAnalyzer needs the macOS 26+ SDK, which the standalone Command Line Tools don't have. The build script points `DEVELOPER_DIR` at Xcode by itself; `xcode-select` is left alone.
+
+```bash
+make install   # build, copy to ~/Applications, launch
+make run       # build and launch from ./build
+make           # just build build/OpenSpeak.app
+```
+
+The build is signed with your "Apple Development" certificate when one is in the keychain (override with `SIGN_IDENTITY=...`). A stable signature means macOS remembers the permissions across rebuilds.
+
+On first launch, allow **Microphone**, **Speech Recognition**, and **Accessibility** (System Settings → Privacy & Security). The menu bar icon (waveform) shows a badge and "Allow …" items until all three are granted. Launch at Login is in the same menu.
+
+## How it works
+
+- `FnKeyMonitor`: Quartz event tap for fn. It swallows the fn event so macOS doesn't also open the emoji picker or switch input source. If that still happens, set System Settings → Keyboard → "Press 🌐 key to" → **Do Nothing**.
+- `AudioCapture`: AVAudioEngine runs only while fn is held, so the mic indicator is otherwise off. The pill turns red on the first real audio buffer.
+- `Transcription`: Apple's `SpeechAnalyzer` + `SpeechTranscriber`, fully on-device, with live (volatile) results while you talk. The language model downloads automatically the first time (progress shows in the menu). A pre-warmed analyzer is kept ready so fn doesn't wait on model loading.
+- `SpeechSession`: fallback to the older `SFSpeechRecognizer`, used while the model downloads or for languages SpeechTranscriber doesn't support.
+- Language follows the system locale; override with `defaults write com.samiareski.openspeak localeIdentifier en-US`. The menu shows which engine is active.
+- `TextInserter`: pastes with ⌘V, then restores your previous clipboard.
+- `HUD`: non-activating, click-through panel, so focus never leaves the app you're typing in.
+
+`OpenSpeak --hud-demo` plays the pill through its states with fake audio, for design work.
+
+## Possible next steps
+
+- Language picker in the menu, option to prefer the built-in mic over Bluetooth headsets.
