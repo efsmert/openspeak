@@ -18,14 +18,17 @@ Pressing another key while holding fn (fn+arrow, fn+F-keys, etc.) cancels dictat
 Requires macOS 26+ and Xcode (or Xcode-beta) in /Applications. SpeechAnalyzer needs the macOS 26+ SDK, which the standalone Command Line Tools don't have. The build script points `DEVELOPER_DIR` at Xcode by itself; `xcode-select` is left alone.
 
 ```bash
-make install   # build, copy to ~/Applications, launch
-make run       # build and launch from ./build
-make           # just build build/OpenSpeak.app
+make install    # build, copy to ~/Applications, start it and keep it running
+make run        # build and launch the dev copy from ./build (pauses the agent)
+make uninstall  # stop it and remove the app + LaunchAgent
+make            # just build build/OpenSpeak.app
 ```
+
+`make install` also loads a LaunchAgent (`~/Library/LaunchAgents/com.samiareski.openspeak.plist`). It starts OpenSpeak at login and relaunches it within a few seconds if it crashes or is killed. Choosing **Quit** from the menu exits cleanly and keeps it closed until the next login (or `make install`). Logs go to `~/Library/Logs/OpenSpeak.log`.
 
 The build is signed with your "Apple Development" certificate when one is in the keychain (override with `SIGN_IDENTITY=...`). A stable signature means macOS remembers the permissions across rebuilds.
 
-On first launch, allow **Microphone**, **Speech Recognition**, and **Accessibility** (System Settings → Privacy & Security). The menu bar icon (waveform) shows a badge and "Allow …" items until all three are granted. Launch at Login is in the same menu.
+On first launch, allow **Microphone**, **Speech Recognition**, and **Accessibility** (System Settings → Privacy & Security). The menu bar icon (waveform) shows a badge and "Allow …" items until all three are granted.
 
 ## How it works
 

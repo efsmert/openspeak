@@ -1,7 +1,7 @@
 import AppKit
-import ServiceManagement
 
-/// Menu bar icon: shows readiness, missing permissions, launch-at-login, quit.
+/// Menu bar icon: shows readiness, engine, missing permissions, quit.
+/// Starting at login is handled by the LaunchAgent (`make install`).
 @MainActor
 final class StatusMenu: NSObject, NSMenuDelegate {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -51,12 +51,6 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         }
 
         menu.addItem(.separator())
-        let login = NSMenuItem(title: "Launch at Login", action: #selector(toggleLogin), keyEquivalent: "")
-        login.target = self
-        login.state = SMAppService.mainApp.status == .enabled ? .on : .off
-        menu.addItem(login)
-
-        menu.addItem(.separator())
         let quit = NSMenuItem(title: "Quit OpenSpeak", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         menu.addItem(quit)
     }
@@ -70,17 +64,5 @@ final class StatusMenu: NSObject, NSMenuDelegate {
     @objc private func grant(_ sender: NSMenuItem) {
         guard let kind = sender.representedObject as? Permissions.Kind else { return }
         permissions.request(kind) { [weak self] in self?.refresh() }
-    }
-
-    @objc private func toggleLogin() {
-        do {
-            if SMAppService.mainApp.status == .enabled {
-                try SMAppService.mainApp.unregister()
-            } else {
-                try SMAppService.mainApp.register()
-            }
-        } catch {
-            NSSound.beep()
-        }
     }
 }

@@ -68,6 +68,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
+// Only one copy may own the fn key. A clean exit keeps launchd from
+// relaunching the duplicate.
+let others = NSRunningApplication.runningApplications(withBundleIdentifier: "com.samiareski.openspeak")
+    .filter { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier }
+if !others.isEmpty && !CommandLine.arguments.contains("--hud-demo") {
+    exit(0)
+}
+
 MainActor.assumeIsolated {
     let app = NSApplication.shared
     let delegate = AppDelegate()

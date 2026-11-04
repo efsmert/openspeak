@@ -129,6 +129,8 @@ final class AnalyzerSession: TranscriptionSession {
     private var finalized = ""
     private var volatile = ""
     private var delivered = false
+    private var resultCount = 0
+    private let createdAt = Date()
 
     var onPartial: ((String) -> Void)?
     var text: String { Self.join(finalized, volatile) }
@@ -158,6 +160,7 @@ final class AnalyzerSession: TranscriptionSession {
             do {
                 for try await result in transcriber.results {
                     guard let self else { return }
+                    self.resultCount += 1
                     let piece = String(result.text.characters)
                     if result.isFinal {
                         self.finalized = Self.join(self.finalized, piece)
@@ -186,10 +189,14 @@ final class AnalyzerSession: TranscriptionSession {
             completion(self.text)
         }
         Task {
-            _ = try? await startTask?.value
-            try? await analyzer.finalizeAndFinishThroughEndOfInput()
+            do { try await startTask?.value } catch {
+                speechLog.error("start failed: \(String(describing: error), privacy: .public)")
+            }
+            do { try await analyzer.finalizeAndFinishThroughEndOfInput() } catch {
+                speechLog.error("finalize failed: \(String(describing: error), privacy: .public)")
+            }
             await resultsTask?.value
-            speechLog.notice("analyzer finished")
+            speechLog.notice("analyzer finished: results=\(self.resultCount, privacy: .public) chars=\(self.text.count, privacy: .public) age=\(String(format: "%.1f", -self.createdAt.timeIntervalSinceNow), privacy: .public)s")
             deliver()
         }
         // Never leave the user waiting on a stuck model.
