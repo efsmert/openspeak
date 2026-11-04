@@ -9,6 +9,7 @@ final class DictationController {
     private let hud: HUDController
     private let permissions: Permissions
     private let audio = AudioCapture()
+    private let callVolume = CallVolumeGuard()
     private var session: TranscriptionSession?
     private var sessionID = 0
     private var pressedAt = Date.distantPast
@@ -51,6 +52,7 @@ final class DictationController {
         }
         self.session = session
 
+        callVolume.begin()
         audio.start(
             onBuffer: { buffer in session.append(buffer) },
             onFirstBuffer: {
@@ -58,6 +60,7 @@ final class DictationController {
                     guard let self, self.sessionID == id, self.state == .starting else { return }
                     self.state = .listening
                     self.hud.show(.listening)
+                    self.callVolume.micStarted()
                 }
             },
             onLevels: { [meter = hud.model.meter] levels, start, slice in
@@ -88,6 +91,7 @@ final class DictationController {
         DispatchQueue.main.asyncAfter(deadline: .now() + releaseTail) { [weak self] in
             guard let self, self.sessionID == id else { return }
             self.audio.stop()
+            self.callVolume.end()
             session.finish { [weak self] text in
                 guard let self, self.sessionID == id else { return }
                 self.session = nil
@@ -104,6 +108,7 @@ final class DictationController {
         guard state != .idle else { return }
         sessionID += 1
         audio.stop()
+        callVolume.end()
         session?.cancel()
         session = nil
         state = .idle
