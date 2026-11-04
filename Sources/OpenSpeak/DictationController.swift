@@ -10,6 +10,7 @@ final class DictationController {
     private let permissions: Permissions
     private let audio = AudioCapture()
     private let callVolume = CallVolumeGuard()
+    private let claudeComposer = ClaudeComposer()
     private var session: TranscriptionSession?
     private var sessionID = 0
     private var pressedAt = Date.distantPast
@@ -53,6 +54,7 @@ final class DictationController {
         self.session = session
 
         callVolume.begin()
+        claudeComposer.prepare()
         audio.start(
             onBuffer: { buffer in session.append(buffer) },
             onFirstBuffer: {
@@ -98,7 +100,13 @@ final class DictationController {
                 self.state = .idle
                 self.hud.hide()
                 let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !cleaned.isEmpty { TextInserter.insert(cleaned) }
+                guard !cleaned.isEmpty else { return }
+                // In Claude, route the text to the chat composer even if focus is elsewhere.
+                if self.claudeComposer.focusComposerIfNeeded() {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { TextInserter.insert(cleaned) }
+                } else {
+                    TextInserter.insert(cleaned)
+                }
             }
         }
     }
