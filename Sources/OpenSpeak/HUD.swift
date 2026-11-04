@@ -26,7 +26,10 @@ final class HUDModel: ObservableObject {
             }
         }
     }
-    @Published var visible = false
+    enum Stage { case hidden, blob, expanded }
+    /// hidden → blob (pops into existence) → expanded (springs open), and back.
+    @Published var stage: Stage = .hidden
+    var visible: Bool { stage != .hidden }
     /// Bumped when the mic goes live; drives the island's little bounce.
     @Published private(set) var listenPulse = 0
     @Published private(set) var words: [String] = []
@@ -91,16 +94,29 @@ final class HUDController {
 
     func show(_ phase: HUDPhase) {
         hideToken += 1
-        if !panel.isVisible || !model.visible {
-            if !panel.isVisible { model.reset() }
-            placeOnActiveScreen()
-            model.phase = phase
-            panel.orderFrontRegardless()
-            DispatchQueue.main.async {
-                withAnimation(IslandMotion.expand) { self.model.visible = true }
-            }
-        } else {
+        let token = hideToken
+        if panel.isVisible, model.stage == .expanded {
             withAnimation(IslandMotion.resize) { model.phase = phase }
+            return
+        }
+        if !panel.isVisible {
+            model.reset()
+            model.stage = .hidden
+            placeOnActiveScreen()
+            panel.orderFrontRegardless()
+        }
+        model.phase = phase
+        DispatchQueue.main.async {
+            guard token == self.hideToken else { return }
+            // A small solid blob pops into existence…
+            if self.model.stage == .hidden {
+                withAnimation(IslandMotion.spawn) { self.model.stage = .blob }
+            }
+            // …and immediately springs open.
+            DispatchQueue.main.asyncAfter(deadline: .now() + IslandMotion.spawnHold) {
+                guard token == self.hideToken else { return }
+                withAnimation(IslandMotion.expand) { self.model.stage = .expanded }
+            }
         }
     }
 
@@ -114,11 +130,17 @@ final class HUDController {
         let token = hideToken
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
             guard token == self.hideToken else { return }
-            withAnimation(IslandMotion.collapse) { self.model.visible = false }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.42) {
+            // Pull back into the blob…
+            withAnimation(IslandMotion.collapse) { self.model.stage = .blob }
+            DispatchQueue.main.asyncAfter(deadline: .now() + IslandMotion.collapseHold) {
                 guard token == self.hideToken else { return }
-                self.panel.orderOut(nil)
-                self.model.reset()
+                // …then shrink it away to nothing.
+                withAnimation(IslandMotion.vanish) { self.model.stage = .hidden }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                    guard token == self.hideToken else { return }
+                    self.panel.orderOut(nil)
+                    self.model.reset()
+                }
             }
         }
     }
@@ -140,17 +162,24 @@ private let wordNSFont = NSFont.systemFont(ofSize: 13, weight: .medium)
 
 /// Springs tuned to feel like the Dynamic Island: quick, with a little give.
 enum IslandMotion {
-    static let expand = Animation.spring(response: 0.48, dampingFraction: 0.74)
-    static let collapse = Animation.spring(response: 0.36, dampingFraction: 0.92)
+    /// Dot → blob, with a little overshoot.
+    static let spawn = Animation.spring(response: 0.26, dampingFraction: 0.58)
+    /// How long the blob exists before it starts opening.
+    static let spawnHold: TimeInterval = 0.08
+    static let expand = Animation.spring(response: 0.5, dampingFraction: 0.72)
     static let resize = Animation.spring(response: 0.44, dampingFraction: 0.8)
+    static let collapse = Animation.spring(response: 0.34, dampingFraction: 0.86)
+    static let collapseHold: TimeInterval = 0.2
+    /// Blob → nothing.
+    static let vanish = Animation.spring(response: 0.22, dampingFraction: 0.95)
 }
 
 private struct HUDView: View {
     @ObservedObject var model: HUDModel
 
     private static let height: CGFloat = 34
-    /// Size of the capsule it grows out of and shrinks back into.
-    private static let seed = CGSize(width: 44, height: 20)
+    /// The blob it grows out of and shrinks back into.
+    private static let blob = CGSize(width: 30, height: 22)
 
     var body: some View {
         VStack {
@@ -163,21 +192,24 @@ private struct HUDView: View {
     }
 
     private var island: some View {
-        HStack(spacing: 10) { content }
+        let expanded = model.stage == .expanded
+        let present = model.stage != .hidden
+        return HStack(spacing: 10) { content }
             .padding(.horizontal, 14)
             .frame(height: Self.height)
             .fixedSize()
-            // Content arrives slightly after the shape starts growing and
-            // leaves before it finishes shrinking.
-            .blur(radius: model.visible ? 0 : 7)
-            .scaleEffect(model.visible ? 1 : 0.7)
-            .opacity(model.visible ? 1 : 0)
-            .frame(width: model.visible ? nil : Self.seed.width, height: model.visible ? Self.height : Self.seed.height)
+            // Content lives only in the opened island; it un-blurs as the
+            // shape grows and blurs away as it pulls back.
+            .blur(radius: expanded ? 0 : 6)
+            .scaleEffect(expanded ? 1 : 0.6)
+            .opacity(expanded ? 1 : 0)
+            .frame(width: expanded ? nil : Self.blob.width, height: expanded ? Self.height : Self.blob.height)
             .background(Capsule(style: .continuous).fill(Color.black))
             .clipShape(Capsule(style: .continuous))
-            // The black shape itself pops in fast and fades only at the very end.
-            .animation(model.visible ? .easeOut(duration: 0.1) : .easeIn(duration: 0.16).delay(0.14)) {
-                $0.opacity(model.visible ? 1 : 0)
+            // The shape never fades: it grows from a point and shrinks back to one.
+            .scaleEffect(present ? 1 : 0.06)
+            .animation(present ? nil : .linear(duration: 0.01).delay(0.13)) {
+                $0.opacity(present ? 1 : 0)
             }
             .keyframeAnimator(initialValue: 1.0, trigger: model.listenPulse) { view, scale in
                 view.scaleEffect(scale, anchor: .bottom)

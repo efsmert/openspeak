@@ -48,7 +48,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 if tick == 120 { hud.show(.finishing) }
                 if tick == 150 { hud.flash("Microphone access needed") }
-                if tick == 200 { timer.invalidate(); NSApp.terminate(nil) }
+                if tick == 220 { timer.invalidate(); NSApp.terminate(nil) }
             }
         }
     }
