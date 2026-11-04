@@ -37,7 +37,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 tick += 1
                 if tick == 12 { hud.show(.listening) }
                 if tick > 12 && tick < 120 {
-                    hud.model.push([Float.random(in: 0.1...0.9), Float.random(in: 0.05...0.7)])
+                    // Fake speech: a wobbling envelope in 10 ms slices.
+                    let start = LevelMeter.now
+                    let levels = (0..<5).map { i -> Float in
+                        let t = Double(tick * 5 + i) * 0.01
+                        return Float(max(0, 0.45 + 0.35 * sin(t * 9) * sin(t * 2.3) + Double.random(in: -0.12...0.12)))
+                    }
+                    hud.model.meter.push(levels, start: start, slice: 0.01)
                     if tick % 6 == 0 { hud.model.transcript = words.prefix((tick - 12) / 6).joined(separator: " ") }
                 }
                 if tick == 120 { hud.show(.finishing) }

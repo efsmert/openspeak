@@ -1,4 +1,5 @@
 import AVFoundation
+import QuartzCore
 
 /// Microphone capture. The engine only runs while fn is held, so the macOS
 /// mic indicator is never on otherwise. All engine work happens on a private
@@ -17,7 +18,7 @@ final class AudioCapture {
     func start(
         onBuffer: @escaping (AVAudioPCMBuffer) -> Void,
         onFirstBuffer: @escaping () -> Void,
-        onLevels: @escaping ([Float]) -> Void,
+        onLevels: @escaping (_ levels: [Float], _ start: Double, _ slice: Double) -> Void,
         onError: @escaping (Error) -> Void
     ) {
         queue.async {
@@ -30,10 +31,14 @@ final class AudioCapture {
                 return
             }
             let firstBuffer = OnceFlag()
-            input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
+            input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, when in
                 if firstBuffer.fire() { onFirstBuffer() }
                 onBuffer(buffer)
-                onLevels(AudioCapture.levels(of: buffer))
+                let rate = buffer.format.sampleRate
+                let start = when.isHostTimeValid
+                    ? AVAudioTime.seconds(forHostTime: when.hostTime)
+                    : CACurrentMediaTime() - Double(buffer.frameLength) / rate
+                onLevels(AudioCapture.levels(of: buffer), start, Double(AudioCapture.sliceFrames(rate)) / rate)
             }
             do {
                 engine.prepare()
@@ -57,12 +62,14 @@ final class AudioCapture {
         self.engine = nil
     }
 
-    /// Loudness of ~20 ms slices of the buffer, normalised to 0...1.
+    static func sliceFrames(_ sampleRate: Double) -> Int { max(64, Int(sampleRate / 100)) }
+
+    /// Loudness of 10 ms slices of the buffer, normalised to 0...1.
     static func levels(of buffer: AVAudioPCMBuffer) -> [Float] {
         guard let channels = buffer.floatChannelData else { return [] }
         let samples = channels[0]
         let count = Int(buffer.frameLength)
-        let slice = max(256, Int(buffer.format.sampleRate / 50))
+        let slice = sliceFrames(buffer.format.sampleRate)
         var out: [Float] = []
         var start = 0
         while start < count {

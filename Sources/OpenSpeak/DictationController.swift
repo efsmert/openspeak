@@ -60,11 +60,8 @@ final class DictationController {
                     self.hud.show(.listening)
                 }
             },
-            onLevels: { levels in
-                DispatchQueue.main.async { [weak self] in
-                    guard let self, self.sessionID == id, self.state == .listening else { return }
-                    self.hud.model.push(levels)
-                }
+            onLevels: { [meter = hud.model.meter] levels, start, slice in
+                meter.push(levels, start: start, slice: slice) // audio thread; drawn per frame
             },
             onError: { error in
                 DispatchQueue.main.async { [weak self] in

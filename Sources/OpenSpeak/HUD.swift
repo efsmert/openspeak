@@ -13,22 +13,46 @@ enum HUDPhase: Equatable {
 
 @MainActor
 final class HUDModel: ObservableObject {
-    static let barCount = 18
+    /// Written from the audio thread, read every display frame. Deliberately
+    /// not @Published: the waveform pulls from it on its own clock.
+    let meter = LevelMeter()
 
-    @Published var phase: HUDPhase = .starting
+    @Published var phase: HUDPhase = .starting {
+        didSet {
+            let live = phase == .listening
+            if live != liveChange.live {
+                liveChange = (live, LevelMeter.now)
+                if live { listenPulse += 1 }
+            }
+        }
+    }
     @Published var visible = false
-    @Published var transcript = ""
-    @Published var levels = [CGFloat](repeating: 0, count: barCount)
+    /// Bumped when the mic goes live; drives the island's little bounce.
+    @Published private(set) var listenPulse = 0
+    @Published private(set) var words: [String] = []
+    /// Index of the first word that arrived in the latest update; words from
+    /// here on reveal one after another.
+    @Published private(set) var revealFrom = 0
+    /// When the waveform last switched between idle and live, so it can ease.
+    private(set) var liveChange: (live: Bool, at: Double) = (false, 0)
 
-    func push(_ newLevels: [Float]) {
-        var next = levels
-        next.append(contentsOf: newLevels.map { CGFloat($0) })
-        levels = Array(next.suffix(Self.barCount))
+    var transcript: String {
+        get { words.joined(separator: " ") }
+        set {
+            let next = newValue.split(whereSeparator: \.isWhitespace).map(String.init)
+            guard next != words else { return }
+            // Keep the reveal anchor on the first word that actually changed.
+            let common = zip(words, next).prefix { $0 == $1 }.count
+            revealFrom = min(common, words.count)
+            words = next
+        }
     }
 
     func reset() {
-        transcript = ""
-        levels = [CGFloat](repeating: 0, count: Self.barCount)
+        words = []
+        revealFrom = 0
+        meter.reset()
+        liveChange = (false, 0)
     }
 }
 
@@ -73,10 +97,10 @@ final class HUDController {
             model.phase = phase
             panel.orderFrontRegardless()
             DispatchQueue.main.async {
-                withAnimation(.spring(response: 0.28, dampingFraction: 0.78)) { self.model.visible = true }
+                withAnimation(IslandMotion.expand) { self.model.visible = true }
             }
         } else {
-            model.phase = phase
+            withAnimation(IslandMotion.resize) { model.phase = phase }
         }
     }
 
@@ -90,8 +114,8 @@ final class HUDController {
         let token = hideToken
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
             guard token == self.hideToken else { return }
-            withAnimation(.easeIn(duration: 0.14)) { self.model.visible = false }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+            withAnimation(IslandMotion.collapse) { self.model.visible = false }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.42) {
                 guard token == self.hideToken else { return }
                 self.panel.orderOut(nil)
                 self.model.reset()
@@ -110,114 +134,224 @@ final class HUDController {
 
 // MARK: - Views
 
+/// SF Pro, the Dynamic Island's typeface.
+private let wordFont = Font.system(size: 13, weight: .medium)
+private let wordNSFont = NSFont.systemFont(ofSize: 13, weight: .medium)
+
+/// Springs tuned to feel like the Dynamic Island: quick, with a little give.
+enum IslandMotion {
+    static let expand = Animation.spring(response: 0.48, dampingFraction: 0.74)
+    static let collapse = Animation.spring(response: 0.36, dampingFraction: 0.92)
+    static let resize = Animation.spring(response: 0.44, dampingFraction: 0.8)
+}
+
 private struct HUDView: View {
     @ObservedObject var model: HUDModel
+
+    private static let height: CGFloat = 34
+    /// Size of the capsule it grows out of and shrinks back into.
+    private static let seed = CGSize(width: 44, height: 20)
 
     var body: some View {
         VStack {
             Spacer(minLength: 0)
-            pill
-                .scaleEffect(model.visible ? 1 : 0.86, anchor: .bottom)
-                .opacity(model.visible ? 1 : 0)
+            island
                 .padding(.bottom, 14)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .environment(\.colorScheme, .dark)
     }
 
-    private var pill: some View {
-        HStack(spacing: 10) {
-            indicator
-                .frame(width: 10, height: 10)
-            content
-        }
-        .padding(.leading, 13)
-        .padding(.trailing, hasText ? 15 : 13)
-        .frame(height: 34)
-        .background(Capsule().fill(Color(white: 0.07).opacity(0.97)))
-        .overlay(Capsule().strokeBorder(Color.white.opacity(0.13), lineWidth: 0.5))
-        .shadow(color: .black.opacity(0.35), radius: 12, y: 4)
-        .animation(.spring(response: 0.3, dampingFraction: 0.85), value: model.phase)
-        .animation(.spring(response: 0.3, dampingFraction: 0.85), value: hasText)
-    }
-
-    private var hasText: Bool {
-        if case .message = model.phase { return true }
-        return !model.transcript.isEmpty
-    }
-
-    @ViewBuilder
-    private var indicator: some View {
-        switch model.phase {
-        case .starting:
-            PulsingDot()
-        case .listening:
-            Circle()
-                .fill(Color(red: 1, green: 0.27, blue: 0.23))
-                .shadow(color: Color(red: 1, green: 0.27, blue: 0.23).opacity(0.8), radius: 4)
-                .transition(.scale(scale: 0.4).combined(with: .opacity))
-        case .finishing:
-            ProgressView()
-                .controlSize(.mini)
-                .scaleEffect(0.8)
-        case .message:
-            Image(systemName: "exclamationmark.circle.fill")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(.yellow)
-        }
+    private var island: some View {
+        HStack(spacing: 10) { content }
+            .padding(.horizontal, 14)
+            .frame(height: Self.height)
+            .fixedSize()
+            // Content arrives slightly after the shape starts growing and
+            // leaves before it finishes shrinking.
+            .blur(radius: model.visible ? 0 : 7)
+            .scaleEffect(model.visible ? 1 : 0.7)
+            .opacity(model.visible ? 1 : 0)
+            .frame(width: model.visible ? nil : Self.seed.width, height: model.visible ? Self.height : Self.seed.height)
+            .background(Capsule(style: .continuous).fill(Color.black))
+            .clipShape(Capsule(style: .continuous))
+            // The black shape itself pops in fast and fades only at the very end.
+            .animation(model.visible ? .easeOut(duration: 0.1) : .easeIn(duration: 0.16).delay(0.14)) {
+                $0.opacity(model.visible ? 1 : 0)
+            }
+            .keyframeAnimator(initialValue: 1.0, trigger: model.listenPulse) { view, scale in
+                view.scaleEffect(scale, anchor: .bottom)
+            } keyframes: { _ in
+                SpringKeyframe(1.055, duration: 0.12, spring: .snappy)
+                SpringKeyframe(1.0, duration: 0.45, spring: .bouncy(duration: 0.45, extraBounce: 0.12))
+            }
+            .animation(IslandMotion.resize, value: model.words)
     }
 
     @ViewBuilder
     private var content: some View {
         if case .message(let text) = model.phase {
+            Image(systemName: "exclamationmark.circle.fill")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(.yellow)
             Text(text)
-                .font(.system(size: 12.5, weight: .medium))
-                .foregroundStyle(.white.opacity(0.9))
+                .font(wordFont)
+                .foregroundStyle(.white.opacity(0.92))
                 .lineLimit(1)
         } else {
-            Waveform(levels: model.levels, live: model.phase == .listening)
-            if !model.transcript.isEmpty {
-                Text(model.transcript)
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(.white.opacity(model.phase == .finishing ? 0.6 : 0.9))
-                    .lineLimit(1)
-                    .truncationMode(.head)
-                    .frame(maxWidth: 420, alignment: .leading)
-                    .fixedSize(horizontal: model.transcript.count < 40, vertical: false)
-                    .transition(.opacity)
+            Waveform(meter: model.meter, liveChange: model.liveChange, running: model.visible)
+            if !model.words.isEmpty {
+                TranscriptRow(words: model.words, revealFrom: model.revealFrom, dimmed: model.phase == .finishing)
+                    .transition(.opacity.combined(with: .scale(scale: 0.9, anchor: .leading)))
             }
         }
     }
 }
 
+/// Scrolling level bars drawn every display frame. Bars sit on a time grid
+/// and glide left continuously; each bar's height is the loudest moment in
+/// its slot. When the mic goes live the bars ripple-bounce once, left to
+/// right, as the cue to start talking.
 private struct Waveform: View {
-    let levels: [CGFloat]
-    let live: Bool
+    let meter: LevelMeter
+    let liveChange: (live: Bool, at: Double)
+    let running: Bool
+
+    private static let bars = 18
+    private static let barWidth: CGFloat = 2.5
+    private static let pitch: CGFloat = 4.5
+    private static let slot: Double = 0.05 // seconds of audio per bar
+    private static let ease: Double = 0.3 // idle <-> live transition
+    private static let rippleStagger: Double = 0.016
+    private static let hop: Double = 0.24
 
     var body: some View {
-        HStack(spacing: 2) {
-            ForEach(levels.indices, id: \.self) { i in
-                Capsule()
-                    .fill(Color.white.opacity(live ? 0.92 : 0.28))
-                    .frame(width: 2.5, height: live ? 3 + levels[i] * 15 : 3)
+        TimelineView(.animation(minimumInterval: nil, paused: !running)) { timeline in
+            // Reading the frame's date makes SwiftUI redraw the canvas every frame.
+            let now = LevelMeter.time(of: timeline.date)
+            Canvas { context, size in
+                let since = now - liveChange.at
+                let p = min(max(since / Self.ease, 0), 1)
+                let eased = 1 - pow(1 - p, 3)
+                let amount = CGFloat(liveChange.live ? eased : 1 - eased)
+
+                let t = now - meter.delay
+                let newest = (t / Self.slot).rounded(.down)
+                let phase = CGFloat(t / Self.slot - newest) * amount // freeze scroll when idle
+                let midY = size.height / 2
+
+                for k in 0...Self.bars {
+                    let x = size.width - Self.barWidth - (CGFloat(k) + phase) * Self.pitch
+                    guard x > -Self.barWidth else { continue }
+                    var level: CGFloat = 0
+                    if amount > 0 {
+                        let end = (newest - Double(k) + 1) * Self.slot
+                        level = CGFloat(pow(meter.peak(from: end - Self.slot, to: end), 0.85))
+                    }
+                    var height = 3 + level * 15 * amount
+                    if liveChange.live {
+                        let column = Double(Self.bars - k) // 0 = leftmost
+                        height += CGFloat(Self.bounce(since - column * Self.rippleStagger)) * 11
+                    }
+                    // Soften bars as they reach either edge.
+                    let edge = min(x / 10, (size.width - x - Self.barWidth) / 4 + 0.4, 1)
+                    let alpha = (0.3 + 0.65 * Double(amount)) * Double(max(edge, 0))
+                    let rect = CGRect(x: x, y: midY - height / 2, width: Self.barWidth, height: height)
+                    context.fill(Capsule().path(in: rect), with: .color(.white.opacity(alpha)))
+                }
             }
         }
-        .frame(height: 18)
-        .animation(.linear(duration: 0.06), value: levels)
-        .animation(.easeOut(duration: 0.2), value: live)
+        .frame(width: CGFloat(Self.bars) * Self.pitch, height: 20)
+    }
+
+    /// One hop and a smaller rebound, 0...1, over about 0.4 s.
+    private static func bounce(_ t: Double) -> Double {
+        guard t > 0 else { return 0 }
+        let u = t / hop
+        if u < 1 { return sin(.pi * u) }
+        if u < 1.6 { return 0.3 * sin(.pi * (u - 1) / 0.6) }
+        return 0
     }
 }
 
-private struct PulsingDot: View {
-    @State private var bright = false
+// MARK: - Transcript
+
+/// One line of words, newest on the right. Each new word fades in on its
+/// own; older words slide left and fade out under the leading edge.
+private struct TranscriptRow: View {
+    let words: [String]
+    let revealFrom: Int
+    let dimmed: Bool
+
+    private static let maxWidth: CGFloat = 420
+    private static let spacing: CGFloat = 3.6
 
     var body: some View {
-        Circle()
-            .fill(Color.white)
-            .opacity(bright ? 0.85 : 0.25)
-            .scaleEffect(bright ? 1 : 0.75)
-            .onAppear {
-                withAnimation(.easeInOut(duration: 0.45).repeatForever(autoreverses: true)) { bright = true }
+        TailRow(spacing: Self.spacing, maxWidth: Self.maxWidth) {
+            ForEach(Array(words.enumerated()), id: \.offset) { index, word in
+                Text(word)
+                    .font(wordFont)
+                    .foregroundStyle(.white.opacity(dimmed ? 0.6 : 0.92))
+                    .contentTransition(.opacity) // revised words cross-fade in place
+                    .transition(.asymmetric(
+                        insertion: .modifier(active: WordReveal(progress: 0), identity: WordReveal(progress: 1))
+                            .animation(.easeOut(duration: 0.42).delay(Double(max(0, index - revealFrom)) * 0.055)),
+                        removal: .identity
+                    ))
             }
+        }
+        .mask(alignment: .trailing) { fadeMask }
+        .animation(.easeOut(duration: 0.25), value: dimmed)
+    }
+
+    /// Fade the leading edge only once the line overflows.
+    private var fadeMask: some View {
+        let overflowing = Self.naturalWidth(words) > Self.maxWidth
+        return HStack(spacing: 0) {
+            LinearGradient(colors: [.clear, .black], startPoint: .leading, endPoint: .trailing)
+                .frame(width: overflowing ? 28 : 0)
+            Rectangle()
+        }
+    }
+
+    private static func naturalWidth(_ words: [String]) -> CGFloat {
+        let attributes: [NSAttributedString.Key: Any] = [.font: wordNSFont]
+        let text = words.reduce(CGFloat(0)) { $0 + ($1 as NSString).size(withAttributes: attributes).width }
+        return text + spacing * CGFloat(max(0, words.count - 1))
+    }
+}
+
+private struct WordReveal: ViewModifier {
+    let progress: Double
+
+    func body(content: Content) -> some View {
+        content
+            .opacity(progress)
+            .blur(radius: (1 - progress) * 5)
+            .offset(y: (1 - progress) * 4)
+            .scaleEffect(0.94 + 0.06 * progress, anchor: .bottomLeading)
+    }
+}
+
+/// Lays words out in a row and right-aligns them, so when the row is wider
+/// than `maxWidth` the oldest words run off the leading edge.
+private struct TailRow: Layout {
+    var spacing: CGFloat
+    var maxWidth: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let sizes = subviews.map { $0.sizeThatFits(.unspecified) }
+        let total = sizes.reduce(0) { $0 + $1.width } + spacing * CGFloat(max(0, sizes.count - 1))
+        return CGSize(width: min(total, maxWidth), height: sizes.map(\.height).max() ?? 0)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let sizes = subviews.map { $0.sizeThatFits(.unspecified) }
+        let total = sizes.reduce(0) { $0 + $1.width } + spacing * CGFloat(max(0, sizes.count - 1))
+        var x = bounds.maxX - total
+        for (subview, size) in zip(subviews, sizes) {
+            subview.place(at: CGPoint(x: x, y: bounds.midY), anchor: .leading, proposal: ProposedViewSize(size))
+            x += size.width + spacing
+        }
     }
 }
