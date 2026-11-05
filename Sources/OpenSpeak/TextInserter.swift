@@ -1,13 +1,26 @@
 import AppKit
 import Carbon.HIToolbox
+import os
+
+private let insertLog = Logger(subsystem: "com.samiareski.openspeak", category: "insert")
 
 /// Puts text into whatever has keyboard focus — text fields, editors,
 /// terminals, browsers — by pasting it, then restoring the user's clipboard.
 enum TextInserter {
+    /// iPhone Mirroring doesn't paste the Mac's clipboard reliably, but it
+    /// forwards key presses to the phone, so there we type the text instead.
+    private static let iPhoneMirroring = "com.apple.ScreenContinuity"
+
     static func insert(_ text: String) {
+        let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        insertLog.notice("inserting \(text.count, privacy: .public) chars into \(front ?? "?", privacy: .public)")
+        if front == iPhoneMirroring {
+            KeyTyper.type(text)
+            return
+        }
+
         let pasteboard = NSPasteboard.general
         let saved = snapshot(pasteboard)
-
         pasteboard.clearContents()
         pasteboard.setString(text, forType: .string)
         // Ask clipboard managers not to record this temporary entry.
@@ -23,15 +36,24 @@ enum TextInserter {
         }
     }
 
+    /// A full ⌘V: Command down, V down/up, Command up. Some apps track
+    /// modifiers from the Command key's own events rather than the flags on
+    /// the V, and would otherwise just type "v".
     private static func pressCommandV() {
         let source = CGEventSource(stateID: .hidSystemState)
-        let key = CGKeyCode(kVK_ANSI_V)
-        let down = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: true)
-        let up = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: false)
-        down?.flags = .maskCommand
-        up?.flags = .maskCommand
-        down?.post(tap: .cghidEventTap)
-        up?.post(tap: .cghidEventTap)
+        let command = CGKeyCode(kVK_Command)
+        let v = CGKeyCode(kVK_ANSI_V)
+        let events: [(CGKeyCode, Bool, CGEventFlags)] = [
+            (command, true, .maskCommand),
+            (v, true, .maskCommand),
+            (v, false, .maskCommand),
+            (command, false, []),
+        ]
+        for (key, down, flags) in events {
+            guard let event = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: down) else { continue }
+            event.flags = flags
+            event.post(tap: .cghidEventTap)
+        }
     }
 
     private typealias Snapshot = [[(NSPasteboard.PasteboardType, Data)]]
