@@ -39,6 +39,24 @@ final class HUDModel: ObservableObject {
     /// When the waveform last switched between idle and live, so it can ease.
     private(set) var liveChange: (live: Bool, at: Double) = (false, 0)
 
+    /// This press will go to Claude: show the Claude mark by the waveform.
+    @Published var claude = false
+    /// Claude's answer, streaming into the opened island.
+    struct Reply: Equatable {
+        var prompt: String
+        var text = ""
+        var status: String? = "Thinking"
+        var done = false
+        var failed = false
+    }
+    @Published var reply: Reply?
+    /// The pointer is over the island (it then takes scrolls and clicks).
+    @Published var hovered = false
+    /// The island's frame in the panel, top-left origin.
+    var islandFrame: CGRect = .zero
+    /// Clicking an open reply dismisses it.
+    var onReplyTap: (() -> Void)?
+
     var transcript: String {
         get { words.joined(separator: " ") }
         set {
@@ -56,18 +74,27 @@ final class HUDModel: ObservableObject {
         revealFrom = 0
         meter.reset()
         liveChange = (false, 0)
+        claude = false
+        reply = nil
+        hovered = false
     }
 }
 
-/// A small pill near the bottom of the screen. It never takes focus or
-/// mouse clicks, so text still lands in the app you were typing in.
+/// A small pill near the bottom of the screen. It never takes focus, and
+/// ignores the mouse except over an open Claude reply (to scroll or dismiss
+/// it), so text still lands in the app you were typing in.
 @MainActor
 final class HUDController {
     let model = HUDModel()
     private let panel: NSPanel
     private var hideToken = 0
+    private var hoverTimer: Timer?
+    /// When a finished reply folds away by itself (pushed back while hovered).
+    private var replyDeadline: Date?
 
-    private static let size = NSSize(width: 620, height: 84)
+    /// Room for the tallest reply; everything outside the island is clear
+    /// and click-through.
+    private static let size = NSSize(width: 620, height: 480)
 
     init() {
         panel = NSPanel(
@@ -90,13 +117,18 @@ final class HUDController {
         host.frame = NSRect(origin: .zero, size: Self.size)
         host.autoresizingMask = [.width, .height]
         panel.contentView = host
+        model.onReplyTap = { [weak self] in self?.hide() }
     }
 
     func show(_ phase: HUDPhase) {
         hideToken += 1
         let token = hideToken
         if panel.isVisible, model.stage == .expanded {
-            withAnimation(IslandMotion.resize) { model.phase = phase }
+            if model.reply != nil { stopHoverTracking() }
+            withAnimation(model.reply != nil ? IslandMotion.expand : IslandMotion.resize) {
+                model.reply = nil
+                model.phase = phase
+            }
             return
         }
         if !panel.isVisible {
@@ -120,6 +152,102 @@ final class HUDController {
         }
     }
 
+    /// Shows or hides the Claude mark beside the waveform.
+    func setClaude(_ on: Bool) {
+        guard model.claude != on else { return }
+        withAnimation(IslandMotion.resize) { model.claude = on }
+    }
+
+    // MARK: Claude replies
+
+    /// Opens the island into a reply card for `prompt`.
+    func showReply(prompt: String) {
+        hideToken += 1
+        replyDeadline = nil
+        if !panel.isVisible {
+            model.reset()
+            placeOnActiveScreen()
+            panel.orderFrontRegardless()
+        }
+        withAnimation(IslandMotion.expand) {
+            model.stage = .expanded
+            model.claude = true
+            model.reply = HUDModel.Reply(prompt: prompt)
+        }
+        startHoverTracking()
+    }
+
+    func appendReply(_ text: String) {
+        guard model.reply != nil else { return }
+        withAnimation(IslandMotion.resize) {
+            model.reply?.text += text
+            model.reply?.status = nil
+        }
+    }
+
+    func replyTool(_ name: String) {
+        guard model.reply != nil else { return }
+        withAnimation(.easeOut(duration: 0.2)) { model.reply?.status = Self.describe(tool: name) }
+    }
+
+    func finishReply(error: String?) {
+        guard var reply = model.reply else { return }
+        reply.done = true
+        reply.status = nil
+        if let error, reply.text.isEmpty {
+            reply.text = error
+            reply.failed = true
+        }
+        withAnimation(IslandMotion.resize) { model.reply = reply }
+        // Leave time to read it, about 3.5 words a second.
+        let words = Double(reply.text.split(whereSeparator: \.isWhitespace).count)
+        replyDeadline = Date().addingTimeInterval(min(max(6 + words / 3.5, 8), 45))
+    }
+
+    private static func describe(tool name: String) -> String {
+        switch name {
+        case "Read": return "Reading"
+        case "Grep", "Glob": return "Searching"
+        case "Bash": return "Running a command"
+        case "Edit", "Write", "NotebookEdit": return "Editing"
+        case "WebSearch": return "Searching the web"
+        case "WebFetch": return "Reading the web"
+        case "Task", "Agent": return "Delegating"
+        default: return name.hasPrefix("mcp__") ? "Using a connector" : "Using \(name)"
+        }
+    }
+
+    /// While a reply is open, let the pointer interact with the island only
+    /// when it's over it, and fold the reply away once its time is up.
+    private func startHoverTracking() {
+        guard hoverTimer == nil else { return }
+        hoverTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.trackHover() }
+        }
+    }
+
+    private func stopHoverTracking() {
+        hoverTimer?.invalidate()
+        hoverTimer = nil
+        replyDeadline = nil
+        panel.ignoresMouseEvents = true
+        if model.hovered { model.hovered = false }
+    }
+
+    private func trackHover() {
+        let f = model.islandFrame
+        let rect = NSRect(x: panel.frame.minX + f.minX, y: panel.frame.maxY - f.maxY, width: f.width, height: f.height)
+        let inside = model.reply != nil && rect.contains(NSEvent.mouseLocation)
+        if panel.ignoresMouseEvents == inside { panel.ignoresMouseEvents = !inside }
+        if model.hovered != inside { model.hovered = inside }
+        guard let deadline = replyDeadline else { return }
+        if inside {
+            replyDeadline = max(deadline, Date().addingTimeInterval(2.5))
+        } else if Date() >= deadline {
+            hide()
+        }
+    }
+
     func flash(_ message: String, for seconds: TimeInterval = 2.2) {
         show(.message(message))
         hide(after: seconds)
@@ -130,6 +258,11 @@ final class HUDController {
         let token = hideToken
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
             guard token == self.hideToken else { return }
+            self.stopHoverTracking()
+            if self.model.reply != nil {
+                // Fold the reply card back into the pill first.
+                withAnimation(IslandMotion.expand) { self.model.reply = nil }
+            }
             // Pull back into the blob…
             withAnimation(IslandMotion.collapse) { self.model.stage = .blob }
             DispatchQueue.main.asyncAfter(deadline: .now() + IslandMotion.collapseHold) {
@@ -194,18 +327,35 @@ private struct HUDView: View {
     private var island: some View {
         let expanded = model.stage == .expanded
         let present = model.stage != .hidden
-        return HStack(spacing: 10) { content }
-            .padding(.horizontal, 14)
-            .frame(height: Self.height)
-            .fixedSize()
+        let reply = expanded ? model.reply : nil
+        let radius: CGFloat = !expanded ? Self.blob.height / 2 : reply != nil ? 22 : Self.height / 2
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        return Group {
+            if let reply {
+                ReplyView(reply: reply, hovered: model.hovered)
+                    .frame(width: 452)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 13)
+                    .transition(.blurReplace)
+            } else {
+                HStack(spacing: 10) { content }
+                    .padding(.horizontal, 14)
+                    .frame(height: Self.height)
+                    .fixedSize()
+                    .transition(.blurReplace)
+            }
+        }
             // Content lives only in the opened island; it un-blurs as the
             // shape grows and blurs away as it pulls back.
             .blur(radius: expanded ? 0 : 6)
             .scaleEffect(expanded ? 1 : 0.6)
             .opacity(expanded ? 1 : 0)
-            .frame(width: expanded ? nil : Self.blob.width, height: expanded ? Self.height : Self.blob.height)
-            .background(Capsule(style: .continuous).fill(Color.black))
-            .clipShape(Capsule(style: .continuous))
+            .frame(width: expanded ? nil : Self.blob.width,
+                   height: expanded ? (reply != nil ? nil : Self.height) : Self.blob.height)
+            .background(shape.fill(Color.black))
+            .clipShape(shape)
+            .contentShape(shape)
+            .onTapGesture { if model.reply != nil { model.onReplyTap?() } }
             // The shape never fades: it grows from a point and shrinks back to one.
             .scaleEffect(present ? 1 : 0.06)
             .animation(present ? nil : .linear(duration: 0.01).delay(0.13)) {
@@ -218,6 +368,7 @@ private struct HUDView: View {
                 SpringKeyframe(1.0, duration: 0.45, spring: .bouncy(duration: 0.45, extraBounce: 0.12))
             }
             .animation(IslandMotion.resize, value: model.words)
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { model.islandFrame = $0 }
     }
 
     @ViewBuilder
@@ -231,6 +382,11 @@ private struct HUDView: View {
                 .foregroundStyle(.white.opacity(0.92))
                 .lineLimit(1)
         } else {
+            if model.claude {
+                ClaudeMark(working: false)
+                    .frame(width: 15, height: 15)
+                    .transition(.scale(scale: 0.2).combined(with: .opacity))
+            }
             Waveform(meter: model.meter, liveChange: model.liveChange, running: model.visible)
             if !model.words.isEmpty {
                 TranscriptRow(words: model.words, revealFrom: model.revealFrom, dimmed: model.phase == .finishing)
@@ -303,6 +459,122 @@ private struct Waveform: View {
         if u < 1 { return sin(.pi * u) }
         if u < 1.6 { return 0.3 * sin(.pi * (u - 1) / 0.6) }
         return 0
+    }
+}
+
+// MARK: - Claude
+
+/// Claude's starburst, in its clay orange. Turns slowly while Claude works.
+private struct ClaudeMark: View {
+    let working: Bool
+
+    static let clay = Color(red: 0.851, green: 0.467, blue: 0.341)
+    private static let rays: [CGFloat] = [1, 0.74, 0.93, 0.7, 0.98, 0.78, 0.9, 0.72, 1, 0.8, 0.86, 0.7]
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: nil, paused: !working)) { timeline in
+            let turn = timeline.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 7) / 7
+            Canvas { context, size in
+                let center = CGPoint(x: size.width / 2, y: size.height / 2)
+                let radius = min(size.width, size.height) / 2
+                let width = radius * 0.24
+                for (i, length) in Self.rays.enumerated() {
+                    let angle = (Double(i) / Double(Self.rays.count) + turn) * 2 * .pi
+                    let dx = CGFloat(cos(angle)), dy = CGFloat(sin(angle))
+                    var ray = Path()
+                    ray.move(to: CGPoint(x: center.x + dx * radius * 0.1, y: center.y + dy * radius * 0.1))
+                    ray.addLine(to: CGPoint(x: center.x + dx * (radius * length - width / 2),
+                                            y: center.y + dy * (radius * length - width / 2)))
+                    context.stroke(ray, with: .color(Self.clay), style: StrokeStyle(lineWidth: width, lineCap: .round))
+                }
+            }
+        }
+    }
+}
+
+/// The opened island: the prompt on top, Claude's answer streaming below.
+/// Follows the newest text while it streams; scrolls when hovered.
+private struct ReplyView: View {
+    let reply: HUDModel.Reply
+    let hovered: Bool
+    @State private var textHeight: CGFloat = 0
+
+    private static let maxBody: CGFloat = 320
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 8) {
+                ClaudeMark(working: !reply.done)
+                    .frame(width: 15, height: 15)
+                Text(reply.prompt)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.5))
+                    .lineLimit(1)
+                    .truncationMode(.head)
+                Spacer(minLength: 6)
+                if let status = reply.status {
+                    Text(status)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.6))
+                        .phaseAnimator([false, true]) { view, bright in
+                            view.opacity(bright ? 1 : 0.45)
+                        } animation: { _ in .easeInOut(duration: 0.75) }
+                        .transition(.opacity)
+                }
+            }
+            if !reply.text.isEmpty {
+                answer(reply.text)
+                    .transition(.opacity)
+            }
+        }
+    }
+
+    private func answer(_ text: String) -> some View {
+        let overflowing = textHeight > Self.maxBody
+        return ScrollViewReader { proxy in
+            ScrollView(.vertical, showsIndicators: hovered) {
+                VStack(spacing: 0) {
+                    Text(Self.render(text))
+                        .font(.system(size: 13))
+                        .foregroundStyle(reply.failed ? Color.yellow : Color.white.opacity(0.92))
+                        .lineSpacing(2.5)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { textHeight = $0 }
+                    Color.clear.frame(height: 1).id("end")
+                }
+            }
+            .scrollDisabled(!overflowing)
+            .frame(height: min(textHeight + 1, Self.maxBody))
+            .mask {
+                VStack(spacing: 0) {
+                    LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
+                        .frame(height: overflowing ? 18 : 0)
+                    Rectangle()
+                }
+            }
+            .onChange(of: text) {
+                guard !hovered else { return }
+                withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo("end", anchor: .bottom) }
+            }
+        }
+    }
+
+    private static let heading = try! Regex(#"^#{1,6}\s+"#)
+    private static let bullet = try! Regex(#"^(\s*)[-*]\s+"#)
+
+    /// Inline markdown (bold, italics, code, links); block syntax made plain.
+    private static func render(_ markdown: String) -> AttributedString {
+        let plain = markdown.split(separator: "\n", omittingEmptySubsequences: false).map { line -> String in
+            var line = String(line)
+            if let match = line.firstMatch(of: heading) { line.removeSubrange(match.range) }
+            if let match = line.firstMatch(of: bullet), let indent = match.output[1].substring {
+                line.replaceSubrange(match.range, with: indent + "• ")
+            }
+            return line
+        }.joined(separator: "\n")
+        let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        return (try? AttributedString(markdown: plain, options: options)) ?? AttributedString(plain)
     }
 }
 

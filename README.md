@@ -6,12 +6,20 @@ A small pill at the bottom of the screen shows what's happening:
 
 | Pill | Meaning |
 | --- | --- |
-| pulsing white dot, flat dots | fn is down, mic is starting. Wait. |
-| **red dot**, moving waveform | mic is live. Talk. Your words show up next to the waveform. |
-| spinner | you let go; the final text is being inserted |
+| still, dim bars | fn is down, mic is starting. Wait. |
+| bars bounce once, then move | mic is live. Talk. Your words show up next to the waveform. |
+| words dim | you let go; the final text is being inserted |
 | yellow ! | something needs attention (usually a permission) |
 
 Pressing another key while holding fn (fn+arrow, fn+F-keys, etc.) cancels dictation, so fn shortcuts still work. A tap shorter than 0.3 s with no speech is ignored.
+
+## Ask Claude
+
+Tap **fn**, then press and hold it again within 0.4 s: an orange Claude mark appears beside the waveform. What you say goes to Claude Code instead of being typed. When you let go, the island opens into a card with your question and Claude's answer streaming in.
+
+- It runs the `claude` CLI headless in `~/workspace`, with your normal Claude Code settings and permissions. Nothing is approved for it, so it can read and search the workspace but is refused anything that would need a permission prompt.
+- A question within 10 minutes of the last exchange continues the same thread, so Claude keeps the context. After that a new thread starts. Threads are ordinary Claude Code sessions; `claude --resume` from `~/workspace` lists them.
+- Hover over the card to scroll it and keep it open. Click it, or tap fn, to dismiss it. Otherwise it folds away by itself after enough time to read it.
 
 ## Build & install
 

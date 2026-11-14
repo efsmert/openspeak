@@ -1,0 +1,268 @@
+import Foundation
+import os
+
+private let agentLog = Logger(subsystem: "com.samiareski.openspeak", category: "claude")
+
+/// Sends a spoken prompt to Claude Code (the `claude` CLI, run headless in
+/// the workspace folder) and streams the reply back. Prompts within ten
+/// minutes of the last exchange continue the same thread, so Claude keeps
+/// the context; after that a new thread starts.
+@MainActor
+final class ClaudeAgent {
+    enum Event {
+        /// More reply text.
+        case text(String)
+        /// Claude started using a tool (Read, Grep, Bash, …).
+        case tool(String)
+        /// The reply is complete, or failed with a message.
+        case done(error: String?)
+    }
+
+    static let workspace = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("workspace")
+    /// How long a thread stays open for follow-ups.
+    static let threadWindow: TimeInterval = 10 * 60
+
+    private static let instructions = """
+        The user is talking to you by voice through a small overlay at the bottom of their Mac's screen. \
+        Their prompt is a speech transcript, so allow for misheard words. Reply briefly in plain sentences; \
+        avoid headings, tables and long code blocks, since the overlay is narrow.
+        """
+
+    private var threadID: String?
+    private var lastActivity = Date.distantPast
+    private var process: Process?
+    private var runID = 0
+
+    var isRunning: Bool { process?.isRunning == true }
+
+    /// Starts a new thread on the next prompt.
+    func resetThread() { threadID = nil }
+
+    func ask(_ prompt: String, onEvent: @escaping (Event) -> Void) {
+        cancel()
+        let resume = Date().timeIntervalSince(lastActivity) < Self.threadWindow ? threadID : nil
+        lastActivity = Date()
+        run(prompt, resume: resume, retried: false, onEvent: onEvent)
+    }
+
+    func cancel() {
+        runID += 1
+        if let process, process.isRunning { process.terminate() }
+        process = nil
+    }
+
+    private func run(_ prompt: String, resume: String?, retried: Bool, onEvent: @escaping (Event) -> Void) {
+        guard let cli = Self.cliPath else {
+            onEvent(.done(error: "Claude Code isn't installed"))
+            return
+        }
+        runID += 1
+        let id = runID
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: cli)
+        var arguments = ["-p", prompt,
+                         "--output-format", "stream-json", "--verbose", "--include-partial-messages",
+                         "--append-system-prompt", Self.instructions]
+        if let resume { arguments += ["--resume", resume] }
+        process.arguments = arguments
+        process.currentDirectoryURL = Self.workspace
+        process.environment = Self.environment
+        process.standardInput = FileHandle.nullDevice
+
+        let output = Pipe()
+        let errors = Pipe()
+        process.standardOutput = output
+        process.standardError = errors
+
+        let parser = StreamParser()
+        let state = RunState()
+
+        output.fileHandleForReading.readabilityHandler = { handle in
+            let data = handle.availableData
+            if data.isEmpty { handle.readabilityHandler = nil; return }
+            let items = parser.feed(data)
+            guard !items.isEmpty else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.runID == id else { return }
+                items.forEach { self.apply($0, state, onEvent) }
+            }
+        }
+        errors.fileHandleForReading.readabilityHandler = { handle in
+            let data = handle.availableData
+            if data.isEmpty { handle.readabilityHandler = nil; return }
+            state.appendError(data)
+        }
+
+        // Normally the reply ends with Claude's result line (see `apply`).
+        // This covers a crash or a failed start. Never read the pipes to the
+        // end here: background processes Claude started can hold them open.
+        process.terminationHandler = { finished in
+            let status = finished.terminationStatus
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+                output.fileHandleForReading.readabilityHandler = nil
+                errors.fileHandleForReading.readabilityHandler = nil
+                guard let self, self.runID == id else { return }
+                self.process = nil
+                parser.flush().forEach { self.apply($0, state, onEvent) }
+                guard !state.finished else { return }
+                state.finished = true
+                self.lastActivity = Date()
+                // A thread that can't be resumed (deleted, expired): start fresh once.
+                if status != 0, resume != nil, !state.sawText, !retried {
+                    agentLog.notice("resume failed (\(status, privacy: .public)); starting a new thread")
+                    self.threadID = nil
+                    self.run(prompt, resume: nil, retried: true, onEvent: onEvent)
+                    return
+                }
+                let detail = state.failure ?? state.lastErrorLine ?? "Claude Code stopped (exit \(status))"
+                agentLog.error("claude failed: \(detail, privacy: .public)")
+                onEvent(.done(error: detail))
+            }
+        }
+
+        do {
+            try process.run()
+            self.process = process
+            agentLog.notice("asked claude (\(resume == nil ? "new thread" : "same thread", privacy: .public))")
+        } catch {
+            onEvent(.done(error: error.localizedDescription))
+        }
+    }
+
+    private func apply(_ item: StreamParser.Item, _ state: RunState, _ onEvent: (Event) -> Void) {
+        switch item {
+        case .thread(let thread): threadID = thread
+        case .text(let text): state.sawText = true; onEvent(.text(text))
+        case .tool(let name): onEvent(.tool(name))
+        case .failed(let message): state.failure = message
+        case .finished:
+            guard !state.finished else { return }
+            state.finished = true
+            lastActivity = Date()
+            if let failure = state.failure { agentLog.error("claude failed: \(failure, privacy: .public)") }
+            onEvent(.done(error: state.failure))
+        }
+    }
+
+    // MARK: - Environment
+
+    private static let cliPath: String? = {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        return ["/opt/homebrew/bin/claude", "\(home)/.local/bin/claude", "/usr/local/bin/claude"]
+            .first { FileManager.default.isExecutableFile(atPath: $0) }
+    }()
+
+    /// Launch agents get a bare PATH; give Claude's tools the usual one.
+    private static let environment: [String: String] = {
+        var env = ProcessInfo.processInfo.environment
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let extra = ["\(home)/.local/bin", "/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin"]
+        env["PATH"] = (extra + [env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"]).joined(separator: ":")
+        return env
+    }()
+}
+
+private final class RunState: @unchecked Sendable {
+    // Main thread only.
+    var sawText = false
+    var failure: String?
+    var finished = false
+
+    // stderr, written from the pipe's thread.
+    private var stderr = Data()
+    private let lock = NSLock()
+
+    func appendError(_ data: Data) {
+        lock.lock(); defer { lock.unlock() }
+        if stderr.count < 64_000 { stderr.append(data) }
+    }
+
+    var lastErrorLine: String? {
+        lock.lock(); defer { lock.unlock() }
+        return String(data: stderr, encoding: .utf8)?
+            .split(separator: "\n").last { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+            .map(String.init)
+    }
+}
+
+/// Turns Claude Code's `stream-json` lines into reply events.
+private final class StreamParser: @unchecked Sendable {
+    enum Item {
+        case thread(String)
+        case text(String)
+        case tool(String)
+        case failed(String)
+        /// The result line: the reply is complete.
+        case finished
+    }
+
+    private var buffer = Data()
+    private var wroteText = false
+    private var needsBreak = false
+    private let lock = NSLock()
+
+    func feed(_ data: Data) -> [Item] {
+        lock.lock(); defer { lock.unlock() }
+        buffer.append(data)
+        var items: [Item] = []
+        while let newline = buffer.firstIndex(of: 0x0A) {
+            let line = buffer[buffer.startIndex..<newline]
+            buffer.removeSubrange(buffer.startIndex...newline)
+            items += parse(line)
+        }
+        return items
+    }
+
+    func flush() -> [Item] {
+        lock.lock(); defer { lock.unlock() }
+        let line = buffer
+        buffer.removeAll()
+        return parse(line)
+    }
+
+    private func parse(_ line: Data) -> [Item] {
+        guard !line.isEmpty,
+              let object = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+              let type = object["type"] as? String else { return [] }
+        // Only the main conversation, not subagents.
+        if let parent = object["parent_tool_use_id"], !(parent is NSNull) { return [] }
+
+        switch type {
+        case "system":
+            if object["subtype"] as? String == "init", let thread = object["session_id"] as? String {
+                return [.thread(thread)]
+            }
+        case "stream_event":
+            guard let event = object["event"] as? [String: Any], let kind = event["type"] as? String else { return [] }
+            if kind == "content_block_start", let block = event["content_block"] as? [String: Any] {
+                switch block["type"] as? String {
+                case "tool_use":
+                    needsBreak = wroteText
+                    return [.tool(block["name"] as? String ?? "tool")]
+                case "text":
+                    needsBreak = needsBreak || wroteText
+                default: break
+                }
+            }
+            if kind == "content_block_delta", let delta = event["delta"] as? [String: Any],
+               delta["type"] as? String == "text_delta", let text = delta["text"] as? String, !text.isEmpty {
+                // Separate text from before and after tool calls.
+                let prefix = needsBreak ? "\n\n" : ""
+                needsBreak = false
+                wroteText = true
+                return [.text(prefix + text)]
+            }
+        case "result":
+            var items: [Item] = []
+            if let thread = object["session_id"] as? String { items.append(.thread(thread)) }
+            if object["is_error"] as? Bool == true {
+                items.append(.failed(object["result"] as? String ?? "Claude Code failed"))
+            }
+            items.append(.finished)
+            return items
+        default: break
+        }
+        return []
+    }
+}

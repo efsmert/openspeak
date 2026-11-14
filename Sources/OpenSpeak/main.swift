@@ -10,6 +10,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let hud = HUDController()
+        if CommandLine.arguments.contains("--hud-demo-claude") {
+            runClaudeDemo(hud)
+            return
+        }
         if CommandLine.arguments.contains("--hud-demo") {
             runHUDDemo(hud)
             return
@@ -53,6 +57,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// Plays a Claude exchange through the HUD with canned text.
+    private func runClaudeDemo(_ hud: HUDController) {
+        hud.show(.starting)
+        hud.setClaude(true)
+        let prompt = "What does the call volume guard in openspeak do?"
+        let answer = """
+            It keeps **Bluetooth headphones** from getting loud when the mic opens. Opening the mic switches \
+            them into call mode, which has its own volume; for the first 2.5 seconds `CallVolumeGuard` snaps \
+            that volume back to what you were listening at, checking every 10 ms because macOS doesn't \
+            always announce the change.
+
+            When the mic closes the headphones go back to normal mode and macOS restores the volume itself.
+            """
+        let chunks = answer.split(separator: " ", omittingEmptySubsequences: false).map { $0 + " " }
+        var tick = 0
+        Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { timer in
+            MainActor.assumeIsolated {
+                tick += 1
+                if tick == 10 { hud.show(.listening) }
+                if tick > 10 && tick < 70 {
+                    let levels = (0..<5).map { i -> Float in
+                        let t = Double(tick * 5 + i) * 0.01
+                        return Float(max(0, 0.45 + 0.35 * sin(t * 9) * sin(t * 2.3)))
+                    }
+                    hud.model.meter.push(levels, start: LevelMeter.now, slice: 0.01)
+                    if tick % 5 == 0 {
+                        hud.model.transcript = prompt.split(separator: " ").prefix((tick - 10) / 5).joined(separator: " ")
+                    }
+                }
+                if tick == 70 { hud.show(.finishing) }
+                if tick == 78 { hud.showReply(prompt: prompt) }
+                if tick == 100 { hud.replyTool("Read") }
+                if tick >= 120, tick - 120 < chunks.count { hud.appendReply(String(chunks[tick - 120])) }
+                if tick == 120 + chunks.count { hud.finishReply(error: nil) }
+                if tick == 120 + chunks.count + 240 { hud.hide() }
+                if tick == 120 + chunks.count + 270 { timer.invalidate(); NSApp.terminate(nil) }
+            }
+        }
+    }
+
     /// The event tap needs Accessibility. Prompt once, then poll until the
     /// user flips the switch in System Settings.
     private func startKeyMonitor() {
@@ -78,7 +122,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 // relaunching the duplicate.
 let others = NSRunningApplication.runningApplications(withBundleIdentifier: "com.samiareski.openspeak")
     .filter { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier }
-if !others.isEmpty && !CommandLine.arguments.contains("--hud-demo") {
+if !others.isEmpty && !CommandLine.arguments.contains(where: { $0.hasPrefix("--hud-demo") }) {
     exit(0)
 }
 
