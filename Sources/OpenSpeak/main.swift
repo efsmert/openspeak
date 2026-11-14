@@ -71,6 +71,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             When the mic closes the headphones go back to normal mode and macOS restores the volume itself.
             """
         let chunks = answer.split(separator: " ", omittingEmptySubsequences: false).map { $0 + " " }
+        let followUp = "And does it ever change my volume after the mic is open?"
+        let chunks2 = "Only during the first 2.5 seconds. After that any change is yours, so it leaves the volume alone until the next time you dictate."
+            .split(separator: " ").map { $0 + " " }
         var tick = 0
         Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { timer in
             MainActor.assumeIsolated {
@@ -91,8 +94,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if tick == 100 { hud.replyTool("Read") }
                 if tick >= 120, tick - 120 < chunks.count { hud.appendReply(String(chunks[tick - 120])) }
                 if tick == 120 + chunks.count { hud.finishReply(error: nil) }
-                if tick == 120 + chunks.count + 240 { hud.hide() }
-                if tick == 120 + chunks.count + 270 { timer.invalidate(); NSApp.terminate(nil) }
+                // A follow-up spoken over the open card.
+                let f = 120 + chunks.count + 40
+                if tick == f { hud.beginFollowUp() }
+                if tick == f + 6 { hud.followUpLive(true) }
+                if tick > f + 6 && tick < f + 60 {
+                    let levels = (0..<5).map { i -> Float in
+                        let t = Double(tick * 5 + i) * 0.01
+                        return Float(max(0, 0.45 + 0.35 * sin(t * 9) * sin(t * 2.3)))
+                    }
+                    hud.model.meter.push(levels, start: LevelMeter.now, slice: 0.01)
+                    if tick % 5 == 0 {
+                        hud.model.transcript = followUp.split(separator: " ").prefix((tick - f - 6) / 5).joined(separator: " ")
+                    }
+                }
+                if tick == f + 60 { hud.followUpLive(false) }
+                if tick == f + 66 { hud.showReply(prompt: followUp) }
+                if tick >= f + 90, tick - f - 90 < chunks2.count { hud.appendReply(String(chunks2[tick - f - 90])) }
+                if tick == f + 90 + chunks2.count { hud.finishReply(error: nil) }
+                if tick == f + 90 + chunks2.count + 160 { hud.hide() }
+                if tick == f + 90 + chunks2.count + 190 { timer.invalidate(); NSApp.terminate(nil) }
             }
         }
     }

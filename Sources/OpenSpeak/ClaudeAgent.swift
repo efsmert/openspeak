@@ -5,11 +5,28 @@ private let agentLog = Logger(subsystem: "com.samiareski.openspeak", category: "
 
 /// Sends a spoken prompt to Claude Code (the `claude` CLI, run headless in
 /// the workspace folder, with permission checks bypassed so it can edit
-/// files and run commands) and streams the reply back. Prompts within ten
-/// minutes of the last exchange continue the same thread, so Claude keeps
-/// the context; after that a new thread starts.
+/// files and run commands) and streams the reply back. Whether a prompt
+/// continues the previous thread, so Claude keeps the context, follows the
+/// thread setting (see `ThreadMode`).
 @MainActor
 final class ClaudeAgent {
+    /// How prompts are grouped into Claude Code threads. Set in Settings.
+    enum ThreadMode: String, CaseIterable, Identifiable {
+        /// One thread for everything; Claude Code compacts it when it gets long.
+        case always
+        /// Continue if the last exchange was within `threadWindow`.
+        case recent
+        /// Every prompt starts a new thread.
+        case never
+
+        var id: String { rawValue }
+        static let key = "claudeThreadMode"
+
+        static var current: ThreadMode {
+            UserDefaults.standard.string(forKey: key).flatMap(ThreadMode.init) ?? .recent
+        }
+    }
+
     enum Event {
         /// More reply text.
         case text(String)
@@ -31,8 +48,16 @@ final class ClaudeAgent {
         code blocks, since the overlay is narrow.
         """
 
-    private var threadID: String?
-    private var lastActivity = Date.distantPast
+    private static let threadKey = "claudeThreadID"
+    private static let activityKey = "claudeLastActivity"
+
+    /// Kept across launches, so "always" really is one thread.
+    private var threadID: String? = UserDefaults.standard.string(forKey: threadKey) {
+        didSet { UserDefaults.standard.set(threadID, forKey: Self.threadKey) }
+    }
+    private var lastActivity = Date(timeIntervalSince1970: UserDefaults.standard.double(forKey: activityKey)) {
+        didSet { UserDefaults.standard.set(lastActivity.timeIntervalSince1970, forKey: Self.activityKey) }
+    }
     private var process: Process?
     private var runID = 0
 
@@ -43,7 +68,12 @@ final class ClaudeAgent {
 
     func ask(_ prompt: String, onEvent: @escaping (Event) -> Void) {
         cancel()
-        let resume = Date().timeIntervalSince(lastActivity) < Self.threadWindow ? threadID : nil
+        let resume: String?
+        switch ThreadMode.current {
+        case .always: resume = threadID
+        case .recent: resume = Date().timeIntervalSince(lastActivity) < Self.threadWindow ? threadID : nil
+        case .never: resume = nil
+        }
         lastActivity = Date()
         run(prompt, resume: resume, retried: false, onEvent: onEvent)
     }

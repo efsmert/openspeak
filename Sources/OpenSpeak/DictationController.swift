@@ -23,6 +23,8 @@ final class DictationController {
     /// This press started over an open reply card, which stays up until
     /// the press is held long enough to be a dictation.
     private var coveringReply = false
+    /// This press is a follow-up spoken over the open reply card.
+    private var followUp = false
 
     let engine = TranscriptionEngine()
     let agent = ClaudeAgent()
@@ -59,11 +61,16 @@ final class DictationController {
         pressedAt = Date()
         mode = pressedAt.timeIntervalSince(lastTap) < doubleTapWindow ? .claude : .dictate
         lastTap = .distantPast
-        // With a Claude reply open, a tap just closes it. Keep the card up
-        // until the press turns out to be a real hold, so a tap never flashes
-        // the dictation pill.
+        // With a Claude reply open, a tap closes it and a double press asks
+        // a follow-up inside the card, which stays readable. A plain hold
+        // dictates as usual, but only swaps the card for the pill once it's
+        // clearly a hold, so a tap never flashes the pill.
         coveringReply = hud.replyOpen
-        if coveringReply {
+        followUp = coveringReply && mode == .claude
+        if followUp {
+            coveringReply = false
+            hud.beginFollowUp()
+        } else if coveringReply {
             DispatchQueue.main.asyncAfter(deadline: .now() + minimumHold) { [weak self] in
                 guard let self, self.sessionID == id, self.coveringReply,
                       self.state == .starting || self.state == .listening else { return }
@@ -90,7 +97,11 @@ final class DictationController {
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.sessionID == id, self.state == .starting else { return }
                     self.state = .listening
-                    if !self.coveringReply { self.hud.show(.listening) }
+                    if self.followUp {
+                        self.hud.followUpLive(true)
+                    } else if !self.coveringReply {
+                        self.hud.show(.listening)
+                    }
                     self.callVolume.micStarted()
                 }
             },
@@ -113,10 +124,15 @@ final class DictationController {
 
         if Date().timeIntervalSince(pressedAt) < minimumHold, session.text.isEmpty {
             lastTap = Date()
-            if coveringReply {
-                // Closing a reply card: fold it away now.
-                coveringReply = false
+            if followUp {
+                // Tap-tap over a card: close it.
+                followUp = false
                 cancel()
+            } else if coveringReply {
+                // Closing a reply card, unless a second press follows to
+                // ask a follow-up; it stays up that long.
+                coveringReply = false
+                cancel(hideAfter: doubleTapWindow)
             } else {
                 // Maybe the first half of a double press: linger briefly so
                 // the island doesn't blink out and back.
@@ -127,7 +143,11 @@ final class DictationController {
 
         coveringReply = false
         state = .finishing
-        hud.show(.finishing)
+        if followUp {
+            hud.followUpLive(false)
+        } else {
+            hud.show(.finishing)
+        }
 
         DispatchQueue.main.asyncAfter(deadline: .now() + releaseTail) { [weak self] in
             guard let self, self.sessionID == id else { return }
@@ -137,9 +157,16 @@ final class DictationController {
                 guard let self, self.sessionID == id else { return }
                 self.session = nil
                 self.state = .idle
+                let wasFollowUp = self.followUp
+                self.followUp = false
                 let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 if self.mode == .claude, !cleaned.isEmpty {
                     self.ask(cleaned)
+                    return
+                }
+                if wasFollowUp {
+                    // Nothing was heard: leave the card as it was.
+                    self.hud.endFollowUp()
                     return
                 }
                 self.hud.hide()
@@ -170,6 +197,19 @@ final class DictationController {
     /// fn was used as part of a shortcut, or something went wrong.
     func cancel(hideAfter delay: TimeInterval = 0) {
         guard state != .idle else { return }
+        speechLog.notice("dictation cancelled (state \(String(describing: self.state), privacy: .public))")
+        if followUp {
+            // Leave the card up; just stop listening.
+            followUp = false
+            sessionID += 1
+            audio.stop()
+            callVolume.end()
+            session?.cancel()
+            session = nil
+            state = .idle
+            hud.endFollowUp()
+            return
+        }
         sessionID += 1
         audio.stop()
         callVolume.end()

@@ -15,12 +15,13 @@ Pressing another key while holding fn (fn+arrow, fn+F-keys, etc.) cancels dictat
 
 ## Ask Claude
 
-Tap **fn**, then press and hold it again within 0.4 s: an orange Claude mark appears beside the waveform. What you say goes to Claude Code instead of being typed. When you let go, the island opens into a card with your question and Claude's answer streaming in.
+Tap **fn**, then press and hold it again within 0.4 s: the waveform turns Claude orange. What you say goes to Claude Code instead of being typed. When you let go, the island opens into a card with your question and Claude's answer streaming in.
 
 - It runs the `claude` CLI headless in `~/workspace` with permissions bypassed (`--permission-mode bypassPermissions`), so it can write and edit files and run commands anywhere you can, without asking. It's told to ask instead of acting when a request that would change things looks misheard.
-- A question within 10 minutes of the last exchange continues the same thread, so Claude keeps the context. After that a new thread starts. Threads are ordinary Claude Code sessions; `claude --resume` from `~/workspace` lists them.
+- **Settings…** in the menu bar menu (⌘,) chooses how prompts are grouped into threads: always continue one thread (kept across restarts; Claude Code compacts it when it gets long), continue only if the last exchange was within 10 minutes (the default), or start a new thread every time. It also has a button to start a fresh thread. Threads are ordinary Claude Code sessions; `claude --resume` from `~/workspace` lists them.
 - A quick tap of fn opens macOS's emoji picker by default. To stop that, set System Settings › Keyboard › "Press 🌐 key to" to "Do Nothing".
-- Hover over the card to scroll it and keep it open. Click it, or tap fn, to dismiss it. Otherwise it folds away by itself after enough time to read it.
+- To answer Claude while its card is open, double-press again. The card stays put: its top line shows a small waveform and your words as you speak, so Claude's questions stay readable. When you let go, the old answer dims until the new one streams in.
+- Hover over the card to scroll it and keep it open. Click it, or tap fn, to dismiss it (a tap closes it after a 0.4 s pause, in case a second press follows). Otherwise it folds away by itself after enough time to read it.
 
 ## Build & install
 

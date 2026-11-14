@@ -1,6 +1,6 @@
 import AppKit
 
-/// Menu bar icon: shows readiness, engine, missing permissions, quit.
+/// Menu bar icon: shows readiness, engine, missing permissions, settings, quit.
 /// Starting at login is handled by the LaunchAgent (`make install`).
 @MainActor
 final class StatusMenu: NSObject, NSMenuDelegate {
@@ -8,6 +8,7 @@ final class StatusMenu: NSObject, NSMenuDelegate {
     private let permissions: Permissions
     private let controller: DictationController
     private let fnMonitor: FnKeyMonitor
+    private lazy var settings = SettingsWindow(agent: controller.agent)
 
     init(permissions: Permissions, controller: DictationController, fnMonitor: FnKeyMonitor) {
         self.permissions = permissions
@@ -51,6 +52,9 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         }
 
         menu.addItem(.separator())
+        let settingsItem = NSMenuItem(title: "Settings…", action: #selector(openSettings), keyEquivalent: ",")
+        settingsItem.target = self
+        menu.addItem(settingsItem)
         let quit = NSMenuItem(title: "Quit OpenSpeak", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         menu.addItem(quit)
     }
@@ -59,6 +63,10 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         let entry = NSMenuItem(title: title, action: nil, keyEquivalent: "")
         entry.isEnabled = false
         return entry
+    }
+
+    @objc private func openSettings() {
+        settings.show()
     }
 
     @objc private func grant(_ sender: NSMenuItem) {

@@ -22,7 +22,8 @@ final class HUDModel: ObservableObject {
             let live = phase == .listening
             if live != liveChange.live {
                 liveChange = (live, LevelMeter.now)
-                if live { listenPulse += 1 }
+                // The bounce is for the pill; an open reply card stays still.
+                if live, reply == nil { listenPulse += 1 }
             }
         }
     }
@@ -39,8 +40,12 @@ final class HUDModel: ObservableObject {
     /// When the waveform last switched between idle and live, so it can ease.
     private(set) var liveChange: (live: Bool, at: Double) = (false, 0)
 
-    /// This press will go to Claude: show the Claude mark by the waveform.
-    @Published var claude = false
+    /// This press will go to Claude: the waveform turns Claude orange.
+    @Published var claude = false {
+        didSet { if claude != oldValue { claudeChange = (claude, LevelMeter.now) } }
+    }
+    /// When the waveform last switched to or from Claude orange, so it can ease.
+    private(set) var claudeChange: (on: Bool, at: Double) = (false, 0)
     /// Claude's answer, streaming into the opened island.
     struct Reply: Equatable {
         var prompt: String
@@ -48,8 +53,12 @@ final class HUDModel: ObservableObject {
         var status: String? = "Thinking"
         var done = false
         var failed = false
+        /// The previous answer, dimmed while a follow-up waits for its own.
+        var stale = false
     }
     @Published var reply: Reply?
+    /// A follow-up is being spoken over the open card.
+    @Published var replyListening = false
     /// The pointer is over the island (it then takes scrolls and clicks).
     @Published var hovered = false
     /// The island's frame in the panel, top-left origin.
@@ -70,13 +79,18 @@ final class HUDModel: ObservableObject {
     }
 
     func reset() {
-        words = []
-        revealFrom = 0
-        meter.reset()
+        clearTranscript()
         liveChange = (false, 0)
         claude = false
         reply = nil
+        replyListening = false
         hovered = false
+    }
+
+    func clearTranscript() {
+        words = []
+        revealFrom = 0
+        meter.reset()
     }
 }
 
@@ -160,7 +174,7 @@ final class HUDController {
     /// A Claude reply card is on screen.
     var replyOpen: Bool { panel.isVisible && model.stage == .expanded && model.reply != nil }
 
-    /// Shows or hides the Claude mark beside the waveform.
+    /// Turns the waveform Claude orange (or back to white).
     func setClaude(_ on: Bool) {
         guard model.claude != on else { return }
         withAnimation(IslandMotion.resize) { model.claude = on }
@@ -168,10 +182,50 @@ final class HUDController {
 
     // MARK: Claude replies
 
-    /// Opens the island into a reply card for `prompt`.
+    // MARK: Follow-ups over an open card
+
+    /// Starts listening for a follow-up without hiding the card: its top
+    /// line shows a small waveform and the words as they're heard.
+    func beginFollowUp() {
+        hideToken += 1 // a tap may have scheduled the card to close
+        replyDeadline = nil
+        model.clearTranscript()
+        model.phase = .starting
+        withAnimation(IslandMotion.resize) { model.replyListening = true }
+    }
+
+    /// The mic is live, or (false) the follow-up was released.
+    func followUpLive(_ live: Bool) {
+        guard model.replyListening else { return }
+        model.phase = live ? .listening : .finishing
+    }
+
+    /// Back to the card as it was (nothing was said, or it was cancelled).
+    func endFollowUp() {
+        guard model.replyListening else { return }
+        withAnimation(IslandMotion.resize) { model.replyListening = false }
+        if let reply = model.reply, reply.done { scheduleReplyDismissal(reply) }
+    }
+
+    /// Opens the island into a reply card for `prompt`. On a card that's
+    /// already open, the prompt line swaps and the old answer dims until the
+    /// new one starts arriving.
     func showReply(prompt: String) {
         hideToken += 1
         replyDeadline = nil
+        if replyOpen, var reply = model.reply {
+            reply.prompt = prompt
+            reply.status = "Thinking"
+            reply.done = false
+            reply.failed = false
+            reply.stale = !reply.text.isEmpty
+            withAnimation(IslandMotion.resize) {
+                model.replyListening = false
+                model.reply = reply
+            }
+            startHoverTracking()
+            return
+        }
         if !panel.isVisible {
             model.reset()
             placeOnActiveScreen()
@@ -188,6 +242,10 @@ final class HUDController {
     func appendReply(_ text: String) {
         guard model.reply != nil else { return }
         withAnimation(IslandMotion.resize) {
+            if model.reply?.stale == true {
+                model.reply?.text = ""
+                model.reply?.stale = false
+            }
             model.reply?.text += text
             model.reply?.status = nil
         }
@@ -202,12 +260,17 @@ final class HUDController {
         guard var reply = model.reply else { return }
         reply.done = true
         reply.status = nil
-        if let error, reply.text.isEmpty {
+        if let error, reply.text.isEmpty || reply.stale {
             reply.text = error
             reply.failed = true
         }
+        reply.stale = false
         withAnimation(IslandMotion.resize) { model.reply = reply }
-        // Leave time to read it, about 3.5 words a second.
+        if !model.replyListening { scheduleReplyDismissal(reply) }
+    }
+
+    /// Leave time to read it, about 3.5 words a second.
+    private func scheduleReplyDismissal(_ reply: HUDModel.Reply) {
         let words = Double(reply.text.split(whereSeparator: \.isWhitespace).count)
         replyDeadline = Date().addingTimeInterval(min(max(6 + words / 3.5, 8), 45))
     }
@@ -337,18 +400,24 @@ private struct HUDView: View {
         let reply = expanded ? model.reply : nil
         let radius: CGFloat = !expanded ? Self.blob.height / 2 : reply != nil ? 22 : Self.height / 2
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
-        return Group {
+        // One container for both contents, so there is a single black shape
+        // that morphs between them. (A Group would give each content its own
+        // shape: one would vanish while the other popped in at its own size.)
+        return IslandStack(current: reply != nil ? .card : .pill) {
             if let reply {
-                ReplyView(reply: reply, hovered: model.hovered)
+                ReplyView(reply: reply, hovered: model.hovered, model: model)
                     .frame(width: 452)
                     .padding(.horizontal, 16)
                     .padding(.vertical, 13)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .layoutValue(key: IslandRole.self, value: .card)
                     .transition(.blurReplace)
             } else {
                 HStack(spacing: 10) { content }
                     .padding(.horizontal, 14)
                     .frame(height: Self.height)
                     .fixedSize()
+                    .layoutValue(key: IslandRole.self, value: .pill)
                     .transition(.blurReplace)
             }
         }
@@ -389,16 +458,36 @@ private struct HUDView: View {
                 .foregroundStyle(.white.opacity(0.92))
                 .lineLimit(1)
         } else {
-            if model.claude {
-                ClaudeMark(working: false)
-                    .frame(width: 15, height: 15)
-                    .transition(.scale(scale: 0.2).combined(with: .opacity))
-            }
-            Waveform(meter: model.meter, liveChange: model.liveChange, running: model.visible)
+            Waveform(meter: model.meter, liveChange: model.liveChange, running: model.visible,
+                     tint: model.claudeChange)
             if !model.words.isEmpty {
                 TranscriptRow(words: model.words, revealFrom: model.revealFrom, dimmed: model.phase == .finishing)
                     .transition(.opacity.combined(with: .scale(scale: 0.9, anchor: .leading)))
             }
+        }
+    }
+}
+
+enum IslandRole: LayoutValueKey {
+    case pill, card
+    static let defaultValue = IslandRole.pill
+}
+
+/// Stacks the island's contents and takes the size of the current one only.
+/// While one content fades out and the other fades in, the outgoing one
+/// doesn't hold the island open, so the shape glides straight to the new size.
+private struct IslandStack: Layout {
+    let current: IslandRole
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let live = subviews.last { $0[IslandRole.self] == current } ?? subviews.last
+        return live?.sizeThatFits(proposal) ?? .zero
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        for subview in subviews {
+            let size = subview.sizeThatFits(subview[IslandRole.self] == current ? ProposedViewSize(bounds.size) : .unspecified)
+            subview.place(at: CGPoint(x: bounds.midX, y: bounds.midY), anchor: .center, proposal: ProposedViewSize(size))
         }
     }
 }
@@ -411,8 +500,9 @@ private struct Waveform: View {
     let meter: LevelMeter
     let liveChange: (live: Bool, at: Double)
     let running: Bool
-
-    private static let bars = 18
+    var bars = 18
+    /// Claude orange instead of white; eases over `ease` from the switch.
+    var tint: (on: Bool, at: Double) = (false, 0)
     private static let barWidth: CGFloat = 2.5
     private static let pitch: CGFloat = 4.5
     private static let slot: Double = 0.05 // seconds of audio per bar
@@ -430,12 +520,16 @@ private struct Waveform: View {
                 let eased = 1 - pow(1 - p, 3)
                 let amount = CGFloat(liveChange.live ? eased : 1 - eased)
 
+                let warm = min(max((now - tint.at) / Self.ease, 0), 1)
+                let orange = tint.on ? warm : 1 - warm
+                let color = Color(red: 1 - 0.149 * orange, green: 1 - 0.533 * orange, blue: 1 - 0.659 * orange)
+
                 let t = now - meter.delay
                 let newest = (t / Self.slot).rounded(.down)
                 let phase = CGFloat(t / Self.slot - newest) * amount // freeze scroll when idle
                 let midY = size.height / 2
 
-                for k in 0...Self.bars {
+                for k in 0...bars {
                     let x = size.width - Self.barWidth - (CGFloat(k) + phase) * Self.pitch
                     guard x > -Self.barWidth else { continue }
                     var level: CGFloat = 0
@@ -445,18 +539,18 @@ private struct Waveform: View {
                     }
                     var height = 3 + level * 15 * amount
                     if liveChange.live {
-                        let column = Double(Self.bars - k) // 0 = leftmost
+                        let column = Double(bars - k) // 0 = leftmost
                         height += CGFloat(Self.bounce(since - column * Self.rippleStagger)) * 11
                     }
                     // Soften bars as they reach either edge.
                     let edge = min(x / 10, (size.width - x - Self.barWidth) / 4 + 0.4, 1)
                     let alpha = (0.3 + 0.65 * Double(amount)) * Double(max(edge, 0))
                     let rect = CGRect(x: x, y: midY - height / 2, width: Self.barWidth, height: height)
-                    context.fill(Capsule().path(in: rect), with: .color(.white.opacity(alpha)))
+                    context.fill(Capsule().path(in: rect), with: .color(color.opacity(alpha)))
                 }
             }
         }
-        .frame(width: CGFloat(Self.bars) * Self.pitch, height: 20)
+        .frame(width: CGFloat(bars) * Self.pitch, height: 20)
     }
 
     /// One hop and a smaller rebound, 0...1, over about 0.4 s.
@@ -504,6 +598,7 @@ private struct ClaudeMark: View {
 private struct ReplyView: View {
     let reply: HUDModel.Reply
     let hovered: Bool
+    @ObservedObject var model: HUDModel
     @State private var textHeight: CGFloat = 0
 
     private static let maxBody: CGFloat = 320
@@ -511,15 +606,35 @@ private struct ReplyView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 8) {
-                ClaudeMark(working: !reply.done)
+                ClaudeMark(working: !reply.done && !model.replyListening)
                     .frame(width: 15, height: 15)
-                Text(reply.prompt)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.5))
-                    .lineLimit(1)
-                    .truncationMode(.head)
-                Spacer(minLength: 6)
-                if let status = reply.status {
+                if model.replyListening {
+                    // A follow-up being spoken: the words as they're heard,
+                    // and a small waveform, all on this one line.
+                    Text(model.words.isEmpty ? "Listening" : model.words.joined(separator: " "))
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.white.opacity(model.words.isEmpty ? 0.45 : 0.85))
+                        .lineLimit(1)
+                        .truncationMode(.head)
+                        .contentTransition(.opacity)
+                        .animation(.easeOut(duration: 0.2), value: model.words)
+                        .transition(.opacity)
+                    Spacer(minLength: 6)
+                    Waveform(meter: model.meter, liveChange: model.liveChange, running: model.visible, bars: 11,
+                             tint: (true, 0))
+                        .scaleEffect(0.8, anchor: .trailing)
+                        .frame(height: 15)
+                        .transition(.opacity.combined(with: .scale(scale: 0.6, anchor: .trailing)))
+                } else {
+                    Text(reply.prompt)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.5))
+                        .lineLimit(1)
+                        .truncationMode(.head)
+                        .transition(.opacity)
+                    Spacer(minLength: 6)
+                }
+                if let status = reply.status, !model.replyListening {
                     Text(status)
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(.white.opacity(0.6))
@@ -543,7 +658,8 @@ private struct ReplyView: View {
                 VStack(spacing: 0) {
                     Text(Self.render(text))
                         .font(.system(size: 13))
-                        .foregroundStyle(reply.failed ? Color.yellow : Color.white.opacity(0.92))
+                        .foregroundStyle(reply.failed ? Color.yellow : Color.white.opacity(reply.stale ? 0.4 : 0.92))
+                        .animation(.easeOut(duration: 0.3), value: reply.stale)
                         .lineSpacing(2.5)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .fixedSize(horizontal: false, vertical: true)
