@@ -70,6 +70,9 @@ final class DictationController {
         if followUp {
             coveringReply = false
             hud.beginFollowUp()
+        } else if mode == .claude, !coveringReply, hud.reopenLastReply(ClaudeAgent.ReplyRecall.effective) {
+            // Settings: bring back the last reply card and listen over it.
+            followUp = true
         } else if coveringReply {
             DispatchQueue.main.asyncAfter(deadline: .now() + minimumHold) { [weak self] in
                 guard let self, self.sessionID == id, self.coveringReply,

@@ -132,6 +132,9 @@ final class HUDController {
         host.autoresizingMask = [.width, .height]
         panel.contentView = host
         model.onReplyTap = { [weak self] in self?.hide() }
+        NotificationCenter.default.addObserver(forName: ClaudeAgent.threadReset, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.forgetLastReply() }
+        }
     }
 
     func show(_ phase: HUDPhase) {
@@ -181,6 +184,58 @@ final class HUDController {
     }
 
     // MARK: Claude replies
+
+    // MARK: The last reply
+
+    private static let lastPromptKey = "lastReplyPrompt"
+    private static let lastTextKey = "lastReplyText"
+    private static let lastAtKey = "lastReplyAt"
+
+    /// The most recent finished reply, kept (across launches) so a double
+    /// press can bring it back.
+    private func rememberReply(_ reply: HUDModel.Reply) {
+        guard !reply.failed, !reply.text.isEmpty else { return }
+        let defaults = UserDefaults.standard
+        defaults.set(reply.prompt, forKey: Self.lastPromptKey)
+        defaults.set(reply.text, forKey: Self.lastTextKey)
+        defaults.set(Date().timeIntervalSince1970, forKey: Self.lastAtKey)
+    }
+
+    private func forgetLastReply() {
+        [Self.lastPromptKey, Self.lastTextKey, Self.lastAtKey].forEach(UserDefaults.standard.removeObject)
+    }
+
+    /// Opens the last reply card, listening for a follow-up, if `recall`
+    /// allows it and there is one. Returns false to show the pill instead.
+    func reopenLastReply(_ recall: ClaudeAgent.ReplyRecall) -> Bool {
+        let defaults = UserDefaults.standard
+        guard recall != .never,
+              let prompt = defaults.string(forKey: Self.lastPromptKey),
+              let text = defaults.string(forKey: Self.lastTextKey) else { return false }
+        let age = Date().timeIntervalSince1970 - defaults.double(forKey: Self.lastAtKey)
+        if recall == .recent, age > ClaudeAgent.threadWindow { return false }
+
+        hideToken += 1
+        replyDeadline = nil
+        if !panel.isVisible {
+            model.reset()
+            placeOnActiveScreen()
+            panel.orderFrontRegardless()
+        }
+        model.clearTranscript()
+        model.phase = .starting
+        var reply = HUDModel.Reply(prompt: prompt, text: text)
+        reply.status = nil
+        reply.done = true
+        withAnimation(IslandMotion.expand) {
+            model.stage = .expanded
+            model.claude = true
+            model.reply = reply
+            model.replyListening = true
+        }
+        startHoverTracking()
+        return true
+    }
 
     // MARK: Follow-ups over an open card
 
@@ -266,6 +321,7 @@ final class HUDController {
         }
         reply.stale = false
         withAnimation(IslandMotion.resize) { model.reply = reply }
+        rememberReply(reply)
         if !model.replyListening { scheduleReplyDismissal(reply) }
     }
 
@@ -565,31 +621,27 @@ private struct Waveform: View {
 
 // MARK: - Claude
 
-/// Claude's starburst, in its clay orange. Turns slowly while Claude works.
-private struct ClaudeMark: View {
-    let working: Bool
-
-    static let clay = Color(red: 0.851, green: 0.467, blue: 0.341)
-    private static let rays: [CGFloat] = [1, 0.74, 0.93, 0.7, 0.98, 0.78, 0.9, 0.72, 1, 0.8, 0.86, 0.7]
+/// A thin gray arc with a fading tail, turning while Claude works.
+private struct Spinner: View {
+    private static let period: Double = 0.85 // seconds per turn
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: nil, paused: !working)) { timeline in
-            let turn = timeline.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 7) / 7
-            Canvas { context, size in
-                let center = CGPoint(x: size.width / 2, y: size.height / 2)
-                let radius = min(size.width, size.height) / 2
-                let width = radius * 0.24
-                for (i, length) in Self.rays.enumerated() {
-                    let angle = (Double(i) / Double(Self.rays.count) + turn) * 2 * .pi
-                    let dx = CGFloat(cos(angle)), dy = CGFloat(sin(angle))
-                    var ray = Path()
-                    ray.move(to: CGPoint(x: center.x + dx * radius * 0.1, y: center.y + dy * radius * 0.1))
-                    ray.addLine(to: CGPoint(x: center.x + dx * (radius * length - width / 2),
-                                            y: center.y + dy * (radius * length - width / 2)))
-                    context.stroke(ray, with: .color(Self.clay), style: StrokeStyle(lineWidth: width, lineCap: .round))
-                }
-            }
+        TimelineView(.animation) { timeline in
+            let turn = timeline.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: Self.period) / Self.period
+            Circle()
+                .trim(from: 0, to: 0.72)
+                .stroke(
+                    AngularGradient(
+                        colors: [.white.opacity(0), .white.opacity(0.55)],
+                        center: .center,
+                        startAngle: .degrees(0),
+                        endAngle: .degrees(0.72 * 360)
+                    ),
+                    style: StrokeStyle(lineWidth: 1.6, lineCap: .round)
+                )
+                .rotationEffect(.degrees(turn * 360))
         }
+        .padding(1)
     }
 }
 
@@ -606,8 +658,11 @@ private struct ReplyView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 8) {
-                ClaudeMark(working: !reply.done && !model.replyListening)
-                    .frame(width: 15, height: 15)
+                if !reply.done && !model.replyListening {
+                    Spinner()
+                        .frame(width: 13, height: 13)
+                        .transition(.opacity.combined(with: .scale(scale: 0.5)))
+                }
                 if model.replyListening {
                     // A follow-up being spoken: the words as they're heard,
                     // and a small waveform, all on this one line.

@@ -39,6 +39,7 @@ final class SettingsWindow {
 private struct SettingsView: View {
     let agent: ClaudeAgent
     @AppStorage(ClaudeAgent.ThreadMode.key) private var mode: ClaudeAgent.ThreadMode = .recent
+    @AppStorage(ClaudeAgent.ReplyRecall.key) private var recall: ClaudeAgent.ReplyRecall = .never
     @State private var threadCleared = false
 
     var body: some View {
@@ -52,6 +53,27 @@ private struct SettingsView: View {
                 .pickerStyle(.radioGroup)
             } footer: {
                 Text(explanation)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Section {
+                Picker("Reply card", selection: $recall) {
+                    Text("Just the waveform and transcript").tag(ClaudeAgent.ReplyRecall.never)
+                    Text("Last reply if Claude was used in the last 10 minutes").tag(ClaudeAgent.ReplyRecall.recent)
+                    Text("Always the last reply").tag(ClaudeAgent.ReplyRecall.always)
+                        // A card shouldn't outlive its thread.
+                        .selectionDisabled(mode == .recent)
+                }
+                .pickerStyle(.radioGroup)
+                .disabled(mode == .never)
+            } footer: {
+                Text(mode == .never
+                     ? "Not available while every prompt starts a new thread."
+                     : mode == .recent
+                        ? "What you see when you double-press fn: the pill, or your last reply card so you can answer it. Showing it always needs threads that always continue."
+                        : "What you see when you double-press fn: the pill, or your last reply card so you can answer it. Threads follow the setting above.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -72,7 +94,10 @@ private struct SettingsView: View {
         .formStyle(.grouped)
         .frame(width: 440)
         .fixedSize()
-        .onChange(of: mode) { threadCleared = false }
+        .onChange(of: mode) {
+            threadCleared = false
+            if mode == .recent, recall == .always { recall = .recent }
+        }
     }
 
     private var explanation: String {

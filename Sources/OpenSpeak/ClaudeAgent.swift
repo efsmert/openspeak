@@ -27,6 +27,33 @@ final class ClaudeAgent {
         }
     }
 
+    /// Whether a double press reopens the last reply card (listening for a
+    /// follow-up) instead of showing the pill. Only what's on screen; it has
+    /// no effect on threads. Set in Settings.
+    enum ReplyRecall: String, CaseIterable, Identifiable {
+        /// Always the waveform pill.
+        case never
+        /// The last card, if Claude answered within `threadWindow`.
+        case recent
+        /// The last card, however long ago.
+        case always
+
+        var id: String { rawValue }
+        static let key = "claudeReplyRecall"
+
+        /// The setting, limited by the thread setting: off when every prompt
+        /// starts a new thread, and no longer than 10 minutes when threads
+        /// only last that long.
+        static var effective: ReplyRecall {
+            let chosen = UserDefaults.standard.string(forKey: key).flatMap(ReplyRecall.init) ?? .never
+            switch ThreadMode.current {
+            case .never: return .never
+            case .recent: return chosen == .always ? .recent : chosen
+            case .always: return chosen
+            }
+        }
+    }
+
     enum Event {
         /// More reply text.
         case text(String)
@@ -64,7 +91,13 @@ final class ClaudeAgent {
     var isRunning: Bool { process?.isRunning == true }
 
     /// Starts a new thread on the next prompt.
-    func resetThread() { threadID = nil }
+    func resetThread() {
+        threadID = nil
+        NotificationCenter.default.post(name: Self.threadReset, object: nil)
+    }
+
+    /// Posted when the user starts a new thread from Settings.
+    static let threadReset = Notification.Name("OpenSpeakClaudeThreadReset")
 
     func ask(_ prompt: String, onEvent: @escaping (Event) -> Void) {
         cancel()
