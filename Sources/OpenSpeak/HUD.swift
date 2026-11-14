@@ -137,6 +137,11 @@ final class HUDController {
             placeOnActiveScreen()
             panel.orderFrontRegardless()
         }
+        // Reopening while a dismissed reply card is still shrinking away.
+        if model.reply != nil {
+            stopHoverTracking()
+            model.reply = nil
+        }
         model.phase = phase
         DispatchQueue.main.async {
             guard token == self.hideToken else { return }
@@ -151,6 +156,9 @@ final class HUDController {
             }
         }
     }
+
+    /// A Claude reply card is on screen.
+    var replyOpen: Bool { panel.isVisible && model.stage == .expanded && model.reply != nil }
 
     /// Shows or hides the Claude mark beside the waveform.
     func setClaude(_ on: Bool) {
@@ -259,11 +267,8 @@ final class HUDController {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
             guard token == self.hideToken else { return }
             self.stopHoverTracking()
-            if self.model.reply != nil {
-                // Fold the reply card back into the pill first.
-                withAnimation(IslandMotion.expand) { self.model.reply = nil }
-            }
-            // Pull back into the blob…
+            // Pull back into the blob (a reply card goes straight there; its
+            // content blurs away as it shrinks)…
             withAnimation(IslandMotion.collapse) { self.model.stage = .blob }
             DispatchQueue.main.asyncAfter(deadline: .now() + IslandMotion.collapseHold) {
                 guard token == self.hideToken else { return }
@@ -301,6 +306,8 @@ enum IslandMotion {
     static let spawnHold: TimeInterval = 0.08
     static let expand = Animation.spring(response: 0.5, dampingFraction: 0.72)
     static let resize = Animation.spring(response: 0.44, dampingFraction: 0.8)
+    /// A reply card growing as text streams in: smooth, no overshoot.
+    static let grow = Animation.spring(response: 0.38, dampingFraction: 1)
     static let collapse = Animation.spring(response: 0.34, dampingFraction: 0.86)
     static let collapseHold: TimeInterval = 0.2
     /// Blob → nothing.
@@ -367,8 +374,8 @@ private struct HUDView: View {
                 SpringKeyframe(1.055, duration: 0.12, spring: .snappy)
                 SpringKeyframe(1.0, duration: 0.45, spring: .bouncy(duration: 0.45, extraBounce: 0.12))
             }
-            .animation(IslandMotion.resize, value: model.words)
             .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { model.islandFrame = $0 }
+            .animation(IslandMotion.resize, value: model.words)
     }
 
     @ViewBuilder
@@ -540,7 +547,11 @@ private struct ReplyView: View {
                         .lineSpacing(2.5)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .fixedSize(horizontal: false, vertical: true)
-                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { textHeight = $0 }
+                        // Measured after layout, outside any animation, so
+                        // animate here: the card then glides open line by line.
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                            withAnimation(IslandMotion.grow) { textHeight = height }
+                        }
                     Color.clear.frame(height: 1).id("end")
                 }
             }
@@ -553,9 +564,10 @@ private struct ReplyView: View {
                     Rectangle()
                 }
             }
-            .onChange(of: text) {
-                guard !hovered else { return }
-                withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo("end", anchor: .bottom) }
+            .onChange(of: textHeight) {
+                // Once it's taller than the card, follow the newest line.
+                guard overflowing, !hovered else { return }
+                withAnimation(IslandMotion.grow) { proxy.scrollTo("end", anchor: .bottom) }
             }
         }
     }

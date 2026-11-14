@@ -4,7 +4,8 @@ import os
 private let agentLog = Logger(subsystem: "com.samiareski.openspeak", category: "claude")
 
 /// Sends a spoken prompt to Claude Code (the `claude` CLI, run headless in
-/// the workspace folder) and streams the reply back. Prompts within ten
+/// the workspace folder, with permission checks bypassed so it can edit
+/// files and run commands) and streams the reply back. Prompts within ten
 /// minutes of the last exchange continue the same thread, so Claude keeps
 /// the context; after that a new thread starts.
 @MainActor
@@ -24,8 +25,10 @@ final class ClaudeAgent {
 
     private static let instructions = """
         The user is talking to you by voice through a small overlay at the bottom of their Mac's screen. \
-        Their prompt is a speech transcript, so allow for misheard words. Reply briefly in plain sentences; \
-        avoid headings, tables and long code blocks, since the overlay is narrow.
+        Their prompt is a speech transcript, so allow for misheard words; if a request that would change files \
+        or run something risky looks garbled, ask rather than guess. You can read, write and edit files and run \
+        commands. Reply briefly in plain sentences, and say what you changed; avoid headings, tables and long \
+        code blocks, since the overlay is narrow.
         """
 
     private var threadID: String?
@@ -63,6 +66,7 @@ final class ClaudeAgent {
         process.executableURL = URL(fileURLWithPath: cli)
         var arguments = ["-p", prompt,
                          "--output-format", "stream-json", "--verbose", "--include-partial-messages",
+                         "--permission-mode", "bypassPermissions",
                          "--append-system-prompt", Self.instructions]
         if let resume { arguments += ["--resume", resume] }
         process.arguments = arguments

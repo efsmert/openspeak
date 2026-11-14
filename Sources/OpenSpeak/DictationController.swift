@@ -20,6 +20,9 @@ final class DictationController {
     private var mode = Mode.dictate
     /// When the last stray tap ended; a press right after it asks Claude.
     private var lastTap = Date.distantPast
+    /// This press started over an open reply card, which stays up until
+    /// the press is held long enough to be a dictation.
+    private var coveringReply = false
 
     let engine = TranscriptionEngine()
     let agent = ClaudeAgent()
@@ -56,8 +59,22 @@ final class DictationController {
         pressedAt = Date()
         mode = pressedAt.timeIntervalSince(lastTap) < doubleTapWindow ? .claude : .dictate
         lastTap = .distantPast
-        hud.show(.starting)
-        hud.setClaude(mode == .claude)
+        // With a Claude reply open, a tap just closes it. Keep the card up
+        // until the press turns out to be a real hold, so a tap never flashes
+        // the dictation pill.
+        coveringReply = hud.replyOpen
+        if coveringReply {
+            DispatchQueue.main.asyncAfter(deadline: .now() + minimumHold) { [weak self] in
+                guard let self, self.sessionID == id, self.coveringReply,
+                      self.state == .starting || self.state == .listening else { return }
+                self.coveringReply = false
+                self.hud.show(self.state == .listening ? .listening : .starting)
+                self.hud.setClaude(self.mode == .claude)
+            }
+        } else {
+            hud.show(.starting)
+            hud.setClaude(mode == .claude)
+        }
 
         session.onPartial = { [weak self] text in
             guard let self, self.sessionID == id else { return }
@@ -73,7 +90,7 @@ final class DictationController {
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.sessionID == id, self.state == .starting else { return }
                     self.state = .listening
-                    self.hud.show(.listening)
+                    if !self.coveringReply { self.hud.show(.listening) }
                     self.callVolume.micStarted()
                 }
             },
@@ -95,13 +112,20 @@ final class DictationController {
         let id = sessionID
 
         if Date().timeIntervalSince(pressedAt) < minimumHold, session.text.isEmpty {
-            // Maybe the first half of a double press: linger briefly so the
-            // island doesn't blink out and back.
             lastTap = Date()
-            cancel(hideAfter: doubleTapWindow)
+            if coveringReply {
+                // Closing a reply card: fold it away now.
+                coveringReply = false
+                cancel()
+            } else {
+                // Maybe the first half of a double press: linger briefly so
+                // the island doesn't blink out and back.
+                cancel(hideAfter: doubleTapWindow)
+            }
             return
         }
 
+        coveringReply = false
         state = .finishing
         hud.show(.finishing)
 
