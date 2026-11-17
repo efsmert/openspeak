@@ -130,16 +130,16 @@ final class DictationController {
             if followUp {
                 // Tap-tap over a card: close it.
                 followUp = false
-                cancel()
+                cancel(micLinger: doubleTapWindow + 0.1)
             } else if coveringReply {
                 // Closing a reply card, unless a second press follows to
                 // ask a follow-up; it stays up that long.
                 coveringReply = false
-                cancel(hideAfter: doubleTapWindow)
+                cancel(hideAfter: doubleTapWindow, micLinger: doubleTapWindow + 0.1)
             } else {
                 // Maybe the first half of a double press: linger briefly so
                 // the island doesn't blink out and back.
-                cancel(hideAfter: doubleTapWindow)
+                cancel(hideAfter: doubleTapWindow, micLinger: doubleTapWindow + 0.1)
             }
             return
         }
@@ -184,6 +184,12 @@ final class DictationController {
         }
     }
 
+    /// Flashes the island at its (new) position, when it isn't in use.
+    func previewIsland() {
+        guard state == .idle else { return }
+        hud.preview()
+    }
+
     /// Sends the prompt to Claude Code and streams the answer into the island.
     private func ask(_ prompt: String) {
         hud.showReply(prompt: prompt)
@@ -198,15 +204,17 @@ final class DictationController {
     }
 
     /// fn was used as part of a shortcut, or something went wrong.
-    func cancel(hideAfter delay: TimeInterval = 0) {
+    /// After a stray tap the mic keeps running briefly (`micLinger`) in case
+    /// it's the first half of a double press.
+    func cancel(hideAfter delay: TimeInterval = 0, micLinger: TimeInterval = 0) {
         guard state != .idle else { return }
         speechLog.notice("dictation cancelled (state \(String(describing: self.state), privacy: .public))")
         if followUp {
             // Leave the card up; just stop listening.
             followUp = false
             sessionID += 1
-            audio.stop()
-            callVolume.end()
+            audio.stop(linger: micLinger)
+            callVolume.end(linger: micLinger)
             session?.cancel()
             session = nil
             state = .idle
@@ -214,8 +222,8 @@ final class DictationController {
             return
         }
         sessionID += 1
-        audio.stop()
-        callVolume.end()
+        audio.stop(linger: micLinger)
+        callVolume.end(linger: micLinger)
         session?.cancel()
         session = nil
         state = .idle

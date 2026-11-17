@@ -11,6 +11,51 @@ enum HUDPhase: Equatable {
     case message(String)
 }
 
+/// Where on the screen the island sits. Set in Settings.
+enum IslandPosition: String, CaseIterable, Identifiable {
+    case bottom, bottomLeft, bottomRight, top, topLeft, topRight
+
+    var id: String { rawValue }
+    static let key = "islandPosition"
+
+    static var current: IslandPosition {
+        UserDefaults.standard.string(forKey: key).flatMap(IslandPosition.init) ?? .bottom
+    }
+
+    var title: String {
+        switch self {
+        case .bottom: "Bottom center"
+        case .bottomLeft: "Bottom left"
+        case .bottomRight: "Bottom right"
+        case .top: "Top center"
+        case .topLeft: "Top left"
+        case .topRight: "Top right"
+        }
+    }
+
+    var atTop: Bool { self == .top || self == .topLeft || self == .topRight }
+    var atLeft: Bool { self == .bottomLeft || self == .topLeft }
+    var atRight: Bool { self == .bottomRight || self == .topRight }
+
+    /// The island hugs this corner or edge of its panel and grows away from it.
+    var alignment: Alignment {
+        switch self {
+        case .bottom: .bottom
+        case .bottomLeft: .bottomLeading
+        case .bottomRight: .bottomTrailing
+        case .top: .top
+        case .topLeft: .topLeading
+        case .topRight: .topTrailing
+        }
+    }
+
+    /// Space between the island and the screen edges it hugs.
+    var margins: EdgeInsets {
+        EdgeInsets(top: atTop ? 10 : 0, leading: atLeft ? 14 : 0,
+                   bottom: atTop ? 0 : 14, trailing: atRight ? 14 : 0)
+    }
+}
+
 @MainActor
 final class HUDModel: ObservableObject {
     /// Written from the audio thread, read every display frame. Deliberately
@@ -61,6 +106,8 @@ final class HUDModel: ObservableObject {
     @Published var replyListening = false
     /// The pointer is over the island (it then takes scrolls and clicks).
     @Published var hovered = false
+    /// Where the island sits; read each time it appears.
+    @Published var position = IslandPosition.bottom
     /// The island's frame in the panel, top-left origin.
     var islandFrame: CGRect = .zero
     /// Clicking an open reply dismisses it.
@@ -402,12 +449,27 @@ final class HUDController {
         }
     }
 
+    /// Shows the island for a moment where it will appear (after the
+    /// position setting changes), unless it's in use.
+    func preview() {
+        guard !panel.isVisible else { return }
+        show(.starting)
+        hide(after: 1.3)
+    }
+
     private func placeOnActiveScreen() {
         let mouse = NSEvent.mouseLocation
         let screen = NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.main
         guard let area = screen?.visibleFrame else { return }
-        let origin = NSPoint(x: area.midX - Self.size.width / 2, y: area.minY + 14)
-        panel.setFrame(NSRect(origin: origin, size: Self.size), display: false)
+        let position = IslandPosition.current
+        model.position = position
+        // The panel sits against the chosen edges; the island hugs the same
+        // edges inside it (see `IslandPosition.margins`).
+        let x = position.atLeft ? area.minX
+            : position.atRight ? area.maxX - Self.size.width
+            : area.midX - Self.size.width / 2
+        let y = position.atTop ? area.maxY - Self.size.height : area.minY
+        panel.setFrame(NSRect(origin: NSPoint(x: x, y: y), size: Self.size), display: false)
     }
 }
 
@@ -441,13 +503,10 @@ private struct HUDView: View {
     private static let blob = CGSize(width: 30, height: 22)
 
     var body: some View {
-        VStack {
-            Spacer(minLength: 0)
-            island
-                .padding(.bottom, 14)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .environment(\.colorScheme, .dark)
+        island
+            .padding(model.position.margins)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: model.position.alignment)
+            .environment(\.colorScheme, .dark)
     }
 
     private var island: some View {
@@ -494,7 +553,7 @@ private struct HUDView: View {
                 $0.opacity(present ? 1 : 0)
             }
             .keyframeAnimator(initialValue: 1.0, trigger: model.listenPulse) { view, scale in
-                view.scaleEffect(scale, anchor: .bottom)
+                view.scaleEffect(scale, anchor: model.position.atTop ? .top : .bottom)
             } keyframes: { _ in
                 SpringKeyframe(1.055, duration: 0.12, spring: .snappy)
                 SpringKeyframe(1.0, duration: 0.45, spring: .bouncy(duration: 0.45, extraBounce: 0.12))
@@ -652,8 +711,12 @@ private struct ReplyView: View {
     let hovered: Bool
     @ObservedObject var model: HUDModel
     @State private var textHeight: CGFloat = 0
+    /// Whether there's text scrolled out of view above / below.
+    @State private var moreAbove = false
+    @State private var moreBelow = false
 
     private static let maxBody: CGFloat = 320
+    private static let fade: CGFloat = 18
 
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
@@ -728,11 +791,24 @@ private struct ReplyView: View {
             }
             .scrollDisabled(!overflowing)
             .frame(height: min(textHeight + 1, Self.maxBody))
+            .onScrollGeometryChange(for: [Bool].self) { geometry in
+                let top = geometry.contentOffset.y + geometry.contentInsets.top
+                let bottom = geometry.contentSize.height - geometry.visibleRect.maxY
+                return [top > 1, bottom > 2]
+            } action: { _, edges in
+                withAnimation(.easeOut(duration: 0.18)) {
+                    moreAbove = edges[0]
+                    moreBelow = edges[1]
+                }
+            }
+            // Fade an edge only where there's more text past it.
             .mask {
                 VStack(spacing: 0) {
                     LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
-                        .frame(height: overflowing ? 18 : 0)
+                        .frame(height: overflowing && moreAbove ? Self.fade : 0)
                     Rectangle()
+                    LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
+                        .frame(height: overflowing && moreBelow ? Self.fade : 0)
                 }
             }
             .onChange(of: textHeight) {

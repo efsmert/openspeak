@@ -77,6 +77,28 @@ final class ClaudeAgent {
 
     private static let threadKey = "claudeThreadID"
     private static let activityKey = "claudeLastActivity"
+    private static let tokensKey = "claudeThreadTokens"
+
+    // Compaction. A long "always" thread is compacted once the conversation
+    // has gone quiet, while Claude Code's prompt cache (kept an hour after
+    // the last reply) is still warm: the summary then costs little, and the
+    // next prompt starts from it instead of the whole history. Never during
+    // a back-and-forth, and not once the cache is cold, when compacting
+    // costs as much as it saves.
+
+    /// Compact threads whose context is at least this many tokens.
+    private static var compactAbove: Int {
+        let override = UserDefaults.standard.integer(forKey: "claudeCompactAbove")
+        return override > 0 ? override : 256_000
+    }
+    /// …after this long without a prompt.
+    private static var compactAfterIdle: TimeInterval {
+        let override = UserDefaults.standard.double(forKey: "claudeCompactIdleSeconds")
+        return override > 0 ? override : 20 * 60
+    }
+    /// Past this, the cache has expired; leave the thread alone.
+    private static let warmCache: TimeInterval = 55 * 60
+    private static let compactFocus = "Keep anything still in progress, decisions made, and anything the user asked you to remember."
 
     /// Kept across launches, so "always" really is one thread.
     private var threadID: String? = UserDefaults.standard.string(forKey: threadKey) {
@@ -85,14 +107,27 @@ final class ClaudeAgent {
     private var lastActivity = Date(timeIntervalSince1970: UserDefaults.standard.double(forKey: activityKey)) {
         didSet { UserDefaults.standard.set(lastActivity.timeIntervalSince1970, forKey: Self.activityKey) }
     }
+    /// Context size of the thread after its last reply.
+    private var threadTokens = UserDefaults.standard.integer(forKey: tokensKey) {
+        didSet { UserDefaults.standard.set(threadTokens, forKey: Self.tokensKey) }
+    }
     private var process: Process?
     private var runID = 0
+    private var compactTimer: DispatchWorkItem?
+    private var compactor: Process?
 
     var isRunning: Bool { process?.isRunning == true }
 
+    init() {
+        // Pick up a compaction that was pending when the app last quit.
+        scheduleCompaction()
+    }
+
     /// Starts a new thread on the next prompt.
     func resetThread() {
+        stopCompaction()
         threadID = nil
+        threadTokens = 0
         NotificationCenter.default.post(name: Self.threadReset, object: nil)
     }
 
@@ -101,6 +136,9 @@ final class ClaudeAgent {
 
     func ask(_ prompt: String, onEvent: @escaping (Event) -> Void) {
         cancel()
+        // You're back: the conversation isn't over. Interrupting a compaction
+        // leaves the thread as it was; it's retried after the next quiet spell.
+        stopCompaction()
         let resume: String?
         switch ThreadMode.current {
         case .always: resume = threadID
@@ -131,7 +169,7 @@ final class ClaudeAgent {
                          "--output-format", "stream-json", "--verbose", "--include-partial-messages",
                          "--permission-mode", "bypassPermissions",
                          "--append-system-prompt", Self.instructions]
-        if let resume { arguments += ["--resume", resume] }
+        if let resume { arguments += ["--resume", resume] } else { threadTokens = 0 }
         process.arguments = arguments
         process.currentDirectoryURL = Self.workspace
         process.environment = Self.environment
@@ -203,13 +241,97 @@ final class ClaudeAgent {
         case .text(let text): state.sawText = true; onEvent(.text(text))
         case .tool(let name): onEvent(.tool(name))
         case .failed(let message): state.failure = message
+        case .context(let tokens): threadTokens = tokens
+        case .compacted: break
         case .finished:
             guard !state.finished else { return }
             state.finished = true
             lastActivity = Date()
             if let failure = state.failure { agentLog.error("claude failed: \(failure, privacy: .public)") }
             onEvent(.done(error: state.failure))
+            scheduleCompaction()
         }
+    }
+
+    // MARK: - Compaction
+
+    /// Arms the compaction timer for the current thread, if it's due one.
+    private func scheduleCompaction() {
+        compactTimer?.cancel()
+        compactTimer = nil
+        guard ThreadMode.current == .always, threadID != nil, threadTokens >= Self.compactAbove else { return }
+        let wait = max(lastActivity.addingTimeInterval(Self.compactAfterIdle).timeIntervalSinceNow, 0)
+        let timer = DispatchWorkItem { [weak self] in self?.compactIfQuiet() }
+        compactTimer = timer
+        // Wall time, so a Mac that slept through the deadline checks on waking.
+        DispatchQueue.main.asyncAfter(wallDeadline: .now() + wait, execute: timer)
+        agentLog.notice("compaction due in \(Int(wait), privacy: .public) s (\(self.threadTokens, privacy: .public) tokens)")
+    }
+
+    private func compactIfQuiet() {
+        compactTimer = nil
+        guard ThreadMode.current == .always, let thread = threadID, threadTokens >= Self.compactAbove,
+              !isRunning, compactor == nil else { return }
+        let quiet = Date().timeIntervalSince(lastActivity)
+        guard quiet >= Self.compactAfterIdle - 1 else { scheduleCompaction(); return }
+        guard quiet < Self.warmCache else {
+            agentLog.notice("skipping compaction: the cache has gone cold")
+            return
+        }
+        compact(thread)
+    }
+
+    private func compact(_ thread: String) {
+        guard let cli = Self.cliPath else { return }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: cli)
+        process.arguments = ["-p", "/compact \(Self.compactFocus)", "--resume", thread,
+                             "--output-format", "stream-json", "--verbose"]
+        process.currentDirectoryURL = Self.workspace
+        process.environment = Self.environment
+        process.standardInput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        let output = Pipe()
+        process.standardOutput = output
+
+        let parser = StreamParser()
+        output.fileHandleForReading.readabilityHandler = { handle in
+            let data = handle.availableData
+            if data.isEmpty { handle.readabilityHandler = nil; return }
+            for case .compacted(let before, let after) in parser.feed(data) {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.compactor === process, self.threadID == thread else { return }
+                    self.threadTokens = after
+                    agentLog.notice("compacted thread: \(before, privacy: .public) → \(after, privacy: .public) tokens")
+                }
+            }
+        }
+        process.terminationHandler = { finished in
+            let status = finished.terminationStatus
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+                output.fileHandleForReading.readabilityHandler = nil
+                guard let self, self.compactor === finished else { return }
+                self.compactor = nil
+                if status != 0 { agentLog.error("compaction failed (exit \(status, privacy: .public))") }
+            }
+        }
+        do {
+            try process.run()
+            compactor = process
+            agentLog.notice("compacting thread (\(self.threadTokens, privacy: .public) tokens)")
+        } catch {
+            agentLog.error("compaction didn't start: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    private func stopCompaction() {
+        compactTimer?.cancel()
+        compactTimer = nil
+        if let compactor, compactor.isRunning {
+            compactor.terminate()
+            agentLog.notice("compaction interrupted")
+        }
+        compactor = nil
     }
 
     // MARK: - Environment
@@ -260,6 +382,10 @@ private final class StreamParser: @unchecked Sendable {
         case text(String)
         case tool(String)
         case failed(String)
+        /// Context size in tokens, as of the latest model call.
+        case context(Int)
+        /// A compaction finished: context size before and after.
+        case compacted(Int, Int)
         /// The result line: the reply is complete.
         case finished
     }
@@ -300,8 +426,19 @@ private final class StreamParser: @unchecked Sendable {
             if object["subtype"] as? String == "init", let thread = object["session_id"] as? String {
                 return [.thread(thread)]
             }
+            if object["subtype"] as? String == "compact_boundary",
+               let meta = object["compact_metadata"] as? [String: Any],
+               let before = meta["pre_tokens"] as? Int, let after = meta["post_tokens"] as? Int {
+                return [.compacted(before, after)]
+            }
         case "stream_event":
             guard let event = object["event"] as? [String: Any], let kind = event["type"] as? String else { return [] }
+            if kind == "message_delta", let usage = event["usage"] as? [String: Any] {
+                // Everything the next call will send: this call's input plus its output.
+                let tokens = ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens"]
+                    .reduce(0) { $0 + (usage[$1] as? Int ?? 0) }
+                return tokens > 0 ? [.context(tokens)] : []
+            }
             if kind == "content_block_start", let block = event["content_block"] as? [String: Any] {
                 switch block["type"] as? String {
                 case "tool_use":

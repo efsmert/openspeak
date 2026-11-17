@@ -8,7 +8,7 @@ final class StatusMenu: NSObject, NSMenuDelegate {
     private let permissions: Permissions
     private let controller: DictationController
     private let fnMonitor: FnKeyMonitor
-    private lazy var settings = SettingsWindow(agent: controller.agent)
+    private lazy var settings = SettingsWindow(agent: controller.agent) { [weak self] in self?.controller.previewIsland() }
 
     init(permissions: Permissions, controller: DictationController, fnMonitor: FnKeyMonitor) {
         self.permissions = permissions

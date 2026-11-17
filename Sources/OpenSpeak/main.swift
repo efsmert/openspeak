@@ -70,7 +70,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
             When the mic closes the headphones go back to normal mode and macOS restores the volume itself.
             """
-        let chunks = answer.split(separator: " ", omittingEmptySubsequences: false).map { $0 + " " }
+        // `--long` makes the answer overflow the card, to check scrolling.
+        let text = CommandLine.arguments.contains("--long")
+            ? Array(repeating: answer, count: 4).joined(separator: "\n\n") : answer
+        let chunks = text.split(separator: " ", omittingEmptySubsequences: false).map { $0 + " " }
         let followUp = "And does it ever change my volume after the mic is open?"
         let chunks2 = "Only during the first 2.5 seconds. After that any change is yours, so it leaves the volume alone until the next time you dictate."
             .split(separator: " ").map { $0 + " " }
