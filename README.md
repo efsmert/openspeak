@@ -2,6 +2,10 @@
 
 Hold **fn** anywhere on macOS, speak, and let go: the text is typed wherever your cursor is (text fields, editors, terminals, browsers).
 
+<p align="center"><img src="docs/dictation.png" width="520" alt="The dictation pill: live waveform with words appearing as you speak"></p>
+
+<p align="center"><img src="docs/ask-claude.png" width="520" alt="Ask Claude: a spoken question and Claude's streamed answer in the reply card"></p>
+
 A small pill at the bottom of the screen shows what's happening:
 
 | Pill | Meaning |
