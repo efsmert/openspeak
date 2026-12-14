@@ -8,6 +8,8 @@ enum HUDPhase: Equatable {
     case listening
     /// fn released, waiting for the final transcript.
     case finishing
+    /// An open prompt the user is typing into; the mic is off.
+    case typing
     case message(String)
 }
 
@@ -56,6 +58,26 @@ enum IslandPosition: String, CaseIterable, Identifiable {
     }
 }
 
+/// A color as three 0...1 components, so it can be blended per frame.
+struct RGB: Equatable {
+    var r: Double, g: Double, b: Double
+    init(_ r: Double, _ g: Double, _ b: Double) { self.r = r; self.g = g; self.b = b }
+    static let white = RGB(1, 1, 1)
+    var color: Color { Color(red: r, green: g, blue: b) }
+
+    func mixed(with other: RGB, _ amount: Double) -> RGB {
+        RGB(r + (other.r - r) * amount, g + (other.g - g) * amount, b + (other.b - b) * amount)
+    }
+}
+
+/// The waveform's color, easing from one to another since `at`.
+struct Tint {
+    var from = RGB.white
+    var to = RGB.white
+    var at: Double = 0
+    static func steady(_ color: RGB) -> Tint { Tint(from: color, to: color, at: 0) }
+}
+
 @MainActor
 final class HUDModel: ObservableObject {
     /// Written from the audio thread, read every display frame. Deliberately
@@ -85,14 +107,26 @@ final class HUDModel: ObservableObject {
     /// When the waveform last switched between idle and live, so it can ease.
     private(set) var liveChange: (live: Bool, at: Double) = (false, 0)
 
-    /// This press will go to Claude: the waveform turns Claude orange.
-    @Published var claude = false {
-        didSet { if claude != oldValue { claudeChange = (claude, LevelMeter.now) } }
+    /// This press goes to a provider (its color), or nil to dictate (white).
+    @Published var accent: Provider? {
+        didSet {
+            guard accent != oldValue else { return }
+            let now = LevelMeter.now
+            // Start from wherever a switch in progress had got to.
+            let p = min(max((now - tint.at) / 0.3, 0), 1)
+            tint = Tint(from: tint.from.mixed(with: tint.to, p), to: accent?.rgb ?? .white, at: now)
+        }
     }
-    /// When the waveform last switched to or from Claude orange, so it can ease.
-    private(set) var claudeChange: (on: Bool, at: Double) = (false, 0)
-    /// Claude's answer, streaming into the opened island.
+    /// The waveform's color, easing between white and the providers' colors.
+    private(set) var tint = Tint()
+    var accentColor: RGB { accent?.rgb ?? .white }
+    /// Text typed into an open prompt (nil while it's listening instead).
+    @Published var typed: String?
+    /// Shown dimmed in an open prompt before anything is said or typed.
+    @Published var placeholder: String?
+    /// The provider's answer, streaming into the opened island.
     struct Reply: Equatable {
+        var provider: Provider
         var prompt: String
         var text = ""
         var status: String? = "Thinking"
@@ -128,7 +162,9 @@ final class HUDModel: ObservableObject {
     func reset() {
         clearTranscript()
         liveChange = (false, 0)
-        claude = false
+        accent = nil
+        typed = nil
+        placeholder = nil
         reply = nil
         replyListening = false
         hovered = false
@@ -179,8 +215,9 @@ final class HUDController {
         host.autoresizingMask = [.width, .height]
         panel.contentView = host
         model.onReplyTap = { [weak self] in self?.hide() }
-        NotificationCenter.default.addObserver(forName: ClaudeAgent.threadReset, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.forgetLastReply() }
+        NotificationCenter.default.addObserver(forName: Agent.threadReset, object: nil, queue: .main) { [weak self] note in
+            let provider = (note.object as? String).flatMap(Provider.init)
+            MainActor.assumeIsolated { if let provider { self?.forgetLastReply(provider) } }
         }
     }
 
@@ -221,46 +258,76 @@ final class HUDController {
         }
     }
 
-    /// A Claude reply card is on screen.
+    /// A reply card is on screen.
     var replyOpen: Bool { panel.isVisible && model.stage == .expanded && model.reply != nil }
 
-    /// Turns the waveform Claude orange (or back to white).
-    func setClaude(_ on: Bool) {
-        guard model.claude != on else { return }
-        withAnimation(IslandMotion.resize) { model.claude = on }
+    /// The provider of the reply card on screen, if any.
+    var replyProvider: Provider? { replyOpen ? model.reply?.provider : nil }
+
+    /// Colors the waveform for a provider (or white for dictation).
+    func setAccent(_ provider: Provider?) {
+        guard model.accent != provider else { return }
+        withAnimation(IslandMotion.resize) { model.accent = provider }
+    }
+
+    /// Shows what's being typed into an open prompt (nil: back to listening).
+    func setTyped(_ text: String?) {
+        if text != nil, model.phase != .typing { model.phase = .typing }
+        withAnimation(.easeOut(duration: 0.15)) { model.typed = text }
+    }
+
+    func setPlaceholder(_ text: String?) {
+        withAnimation(.easeOut(duration: 0.2)) { model.placeholder = text }
+    }
+
+    /// Swaps an open reply card for the pill (the provider was switched).
+    func leaveCard(_ phase: HUDPhase) {
+        guard model.reply != nil else { return }
+        stopHoverTracking()
+        withAnimation(IslandMotion.expand) {
+            model.reply = nil
+            model.replyListening = false
+            model.phase = phase
+        }
     }
 
     // MARK: Claude replies
 
     // MARK: The last reply
 
-    private static let lastPromptKey = "lastReplyPrompt"
-    private static let lastTextKey = "lastReplyText"
-    private static let lastAtKey = "lastReplyAt"
+    /// Where each provider's last reply is kept. Claude's keys predate Muse.
+    private static func lastReplyKeys(_ provider: Provider) -> (prompt: String, text: String, at: String) {
+        provider == .claude
+            ? ("lastReplyPrompt", "lastReplyText", "lastReplyAt")
+            : (provider.key("LastReplyPrompt"), provider.key("LastReplyText"), provider.key("LastReplyAt"))
+    }
 
-    /// The most recent finished reply, kept (across launches) so a double
-    /// press can bring it back.
+    /// Each provider's most recent finished reply, kept (across launches) so
+    /// a double press can bring it back.
     private func rememberReply(_ reply: HUDModel.Reply) {
         guard !reply.failed, !reply.text.isEmpty else { return }
         let defaults = UserDefaults.standard
-        defaults.set(reply.prompt, forKey: Self.lastPromptKey)
-        defaults.set(reply.text, forKey: Self.lastTextKey)
-        defaults.set(Date().timeIntervalSince1970, forKey: Self.lastAtKey)
+        let keys = Self.lastReplyKeys(reply.provider)
+        defaults.set(reply.prompt, forKey: keys.prompt)
+        defaults.set(reply.text, forKey: keys.text)
+        defaults.set(Date().timeIntervalSince1970, forKey: keys.at)
     }
 
-    private func forgetLastReply() {
-        [Self.lastPromptKey, Self.lastTextKey, Self.lastAtKey].forEach(UserDefaults.standard.removeObject)
+    private func forgetLastReply(_ provider: Provider) {
+        let keys = Self.lastReplyKeys(provider)
+        [keys.prompt, keys.text, keys.at].forEach(UserDefaults.standard.removeObject)
     }
 
-    /// Opens the last reply card, listening for a follow-up, if `recall`
-    /// allows it and there is one. Returns false to show the pill instead.
-    func reopenLastReply(_ recall: ClaudeAgent.ReplyRecall) -> Bool {
+    /// Opens the provider's last reply card, listening for a follow-up, if
+    /// `recall` allows it and there is one. Returns false to show the pill.
+    func reopenLastReply(_ recall: ReplyRecall, provider: Provider) -> Bool {
         let defaults = UserDefaults.standard
+        let keys = Self.lastReplyKeys(provider)
         guard recall != .never,
-              let prompt = defaults.string(forKey: Self.lastPromptKey),
-              let text = defaults.string(forKey: Self.lastTextKey) else { return false }
-        let age = Date().timeIntervalSince1970 - defaults.double(forKey: Self.lastAtKey)
-        if recall == .recent, age > ClaudeAgent.threadWindow { return false }
+              let prompt = defaults.string(forKey: keys.prompt),
+              let text = defaults.string(forKey: keys.text) else { return false }
+        let age = Date().timeIntervalSince1970 - defaults.double(forKey: keys.at)
+        if recall == .recent, age > Agent.threadWindow { return false }
 
         hideToken += 1
         replyDeadline = nil
@@ -271,12 +338,12 @@ final class HUDController {
         }
         model.clearTranscript()
         model.phase = .starting
-        var reply = HUDModel.Reply(prompt: prompt, text: text)
+        var reply = HUDModel.Reply(provider: provider, prompt: prompt, text: text)
         reply.status = nil
         reply.done = true
         withAnimation(IslandMotion.expand) {
             model.stage = .expanded
-            model.claude = true
+            model.accent = provider
             model.reply = reply
             model.replyListening = true
         }
@@ -298,24 +365,29 @@ final class HUDController {
 
     /// The mic is live, or (false) the follow-up was released.
     func followUpLive(_ live: Bool) {
-        guard model.replyListening else { return }
+        guard model.replyListening, model.phase != .typing else { return }
         model.phase = live ? .listening : .finishing
     }
 
     /// Back to the card as it was (nothing was said, or it was cancelled).
     func endFollowUp() {
         guard model.replyListening else { return }
-        withAnimation(IslandMotion.resize) { model.replyListening = false }
+        withAnimation(IslandMotion.resize) {
+            model.replyListening = false
+            model.typed = nil
+        }
         if let reply = model.reply, reply.done { scheduleReplyDismissal(reply) }
     }
 
     /// Opens the island into a reply card for `prompt`. On a card that's
     /// already open, the prompt line swaps and the old answer dims until the
     /// new one starts arriving.
-    func showReply(prompt: String) {
+    func showReply(prompt: String, provider: Provider) {
         hideToken += 1
         replyDeadline = nil
-        if replyOpen, var reply = model.reply {
+        model.typed = nil
+        model.placeholder = nil
+        if replyOpen, var reply = model.reply, reply.provider == provider {
             reply.prompt = prompt
             reply.status = "Thinking"
             reply.done = false
@@ -335,8 +407,9 @@ final class HUDController {
         }
         withAnimation(IslandMotion.expand) {
             model.stage = .expanded
-            model.claude = true
-            model.reply = HUDModel.Reply(prompt: prompt)
+            model.accent = provider
+            model.replyListening = false
+            model.reply = HUDModel.Reply(provider: provider, prompt: prompt)
         }
         startHoverTracking()
     }
@@ -387,6 +460,8 @@ final class HUDController {
         case "WebSearch": return "Searching the web"
         case "WebFetch": return "Reading the web"
         case "Task", "Agent": return "Delegating"
+        case "TodoWrite": return "Planning"
+        case "MuseFallback": return "Trying OpenRouter"
         default: return name.hasPrefix("mcp__") ? "Using a connector" : "Using \(name)"
         }
     }
@@ -515,6 +590,7 @@ private struct HUDView: View {
         let reply = expanded ? model.reply : nil
         let radius: CGFloat = !expanded ? Self.blob.height / 2 : reply != nil ? 22 : Self.height / 2
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        let pulseAnchor: UnitPoint = model.position.atTop ? .top : .bottom
         // One container for both contents, so there is a single black shape
         // that morphs between them. (A Group would give each content its own
         // shape: one would vanish while the other popped in at its own size.)
@@ -552,14 +628,15 @@ private struct HUDView: View {
             .animation(present ? nil : .linear(duration: 0.01).delay(0.13)) {
                 $0.opacity(present ? 1 : 0)
             }
-            .keyframeAnimator(initialValue: 1.0, trigger: model.listenPulse) { view, scale in
-                view.scaleEffect(scale, anchor: model.position.atTop ? .top : .bottom)
+            .keyframeAnimator(initialValue: 1.0, trigger: model.listenPulse) { [pulseAnchor] view, scale in
+                view.scaleEffect(scale, anchor: pulseAnchor)
             } keyframes: { _ in
                 SpringKeyframe(1.055, duration: 0.12, spring: .snappy)
                 SpringKeyframe(1.0, duration: 0.45, spring: .bouncy(duration: 0.45, extraBounce: 0.12))
             }
             .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { model.islandFrame = $0 }
             .animation(IslandMotion.resize, value: model.words)
+            .animation(IslandMotion.resize, value: model.typed)
     }
 
     @ViewBuilder
@@ -574,10 +651,18 @@ private struct HUDView: View {
                 .lineLimit(1)
         } else {
             Waveform(meter: model.meter, liveChange: model.liveChange, running: model.visible,
-                     tint: model.claudeChange)
-            if !model.words.isEmpty {
+                     tint: model.tint)
+            if let typed = model.typed {
+                TypedRow(text: typed, caret: model.accentColor.color, font: wordNSFont, maxWidth: 420)
+                    .transition(.opacity)
+            } else if !model.words.isEmpty {
                 TranscriptRow(words: model.words, revealFrom: model.revealFrom, dimmed: model.phase == .finishing)
                     .transition(.opacity.combined(with: .scale(scale: 0.9, anchor: .leading)))
+            } else if let placeholder = model.placeholder {
+                Text(placeholder)
+                    .font(wordFont)
+                    .foregroundStyle(.white.opacity(0.4))
+                    .transition(.opacity)
             }
         }
     }
@@ -616,8 +701,8 @@ private struct Waveform: View {
     let liveChange: (live: Bool, at: Double)
     let running: Bool
     var bars = 18
-    /// Claude orange instead of white; eases over `ease` from the switch.
-    var tint: (on: Bool, at: Double) = (false, 0)
+    /// Its color; eases over `ease` from a switch.
+    var tint = Tint()
     private static let barWidth: CGFloat = 2.5
     private static let pitch: CGFloat = 4.5
     private static let slot: Double = 0.05 // seconds of audio per bar
@@ -635,9 +720,8 @@ private struct Waveform: View {
                 let eased = 1 - pow(1 - p, 3)
                 let amount = CGFloat(liveChange.live ? eased : 1 - eased)
 
-                let warm = min(max((now - tint.at) / Self.ease, 0), 1)
-                let orange = tint.on ? warm : 1 - warm
-                let color = Color(red: 1 - 0.149 * orange, green: 1 - 0.533 * orange, blue: 1 - 0.659 * orange)
+                let blend = min(max((now - tint.at) / Self.ease, 0), 1)
+                let color = tint.from.mixed(with: tint.to, blend).color
 
                 let t = now - meter.delay
                 let newest = (t / Self.slot).rounded(.down)
@@ -726,10 +810,16 @@ private struct ReplyView: View {
                         .frame(width: 13, height: 13)
                         .transition(.opacity.combined(with: .scale(scale: 0.5)))
                 }
-                if model.replyListening {
+                if model.replyListening, let typed = model.typed {
+                    // A follow-up being typed.
+                    TypedRow(text: typed, caret: reply.provider.rgb.color,
+                             font: .systemFont(ofSize: 12, weight: .medium), maxWidth: 440)
+                        .transition(.opacity)
+                    Spacer(minLength: 6)
+                } else if model.replyListening {
                     // A follow-up being spoken: the words as they're heard,
                     // and a small waveform, all on this one line.
-                    Text(model.words.isEmpty ? "Listening" : model.words.joined(separator: " "))
+                    Text(model.words.isEmpty ? model.placeholder ?? "Listening" : model.words.joined(separator: " "))
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(.white.opacity(model.words.isEmpty ? 0.45 : 0.85))
                         .lineLimit(1)
@@ -739,7 +829,7 @@ private struct ReplyView: View {
                         .transition(.opacity)
                     Spacer(minLength: 6)
                     Waveform(meter: model.meter, liveChange: model.liveChange, running: model.visible, bars: 11,
-                             tint: (true, 0))
+                             tint: .steady(reply.provider.rgb))
                         .scaleEffect(0.8, anchor: .trailing)
                         .frame(height: 15)
                         .transition(.opacity.combined(with: .scale(scale: 0.6, anchor: .trailing)))
@@ -841,6 +931,32 @@ private struct ReplyView: View {
 
 /// One line of words, newest on the right. Each new word fades in on its
 /// own; older words slide left and fade out under the leading edge.
+/// Typed text with a blinking caret; a long line keeps its end in view.
+private struct TypedRow: View {
+    let text: String
+    let caret: Color
+    let font: NSFont
+    let maxWidth: CGFloat
+
+    var body: some View {
+        let natural = (text as NSString).size(withAttributes: [.font: font]).width.rounded(.up)
+        HStack(spacing: 1) {
+            Text(text)
+                .font(Font(font))
+                .foregroundStyle(.white.opacity(0.92))
+                .lineLimit(1)
+                .truncationMode(.head)
+            RoundedRectangle(cornerRadius: 0.75)
+                .fill(caret)
+                .frame(width: 1.5, height: font.pointSize + 2)
+                .phaseAnimator([1.0, 0.15]) { view, opacity in
+                    view.opacity(opacity)
+                } animation: { _ in .easeInOut(duration: 0.5) }
+        }
+        .frame(width: min(natural + 3, maxWidth), alignment: .trailing)
+    }
+}
+
 private struct TranscriptRow: View {
     let words: [String]
     let revealFrom: Int

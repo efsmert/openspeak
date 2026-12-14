@@ -24,6 +24,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         fnMonitor.onFnDown = { [weak self] in self?.controller.fnDown() }
         fnMonitor.onFnUp = { [weak self] in self?.controller.fnUp() }
         fnMonitor.onInterrupted = { [weak self] in self?.controller.cancel() }
+        fnMonitor.onPromptKey = { [weak self] key in self?.controller.promptKey(key) ?? false }
+        controller.onCaptureKeys = { [weak fnMonitor] on in fnMonitor?.capturingKeys = on }
 
         permissions.requestAudioPermissions { [weak self] in
             self?.startKeyMonitor()
@@ -57,10 +59,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// Plays a Claude exchange through the HUD with canned text.
+    /// Plays a prompt exchange through the HUD with canned text (`--muse`
+    /// for Muse's colors, `--long` for a reply that overflows the card).
     private func runClaudeDemo(_ hud: HUDController) {
+        let provider: Provider = CommandLine.arguments.contains("--muse") ? .muse : .claude
         hud.show(.starting)
-        hud.setClaude(true)
+        hud.setAccent(provider)
         let prompt = "What does the call volume guard in openspeak do?"
         let answer = """
             It keeps **Bluetooth headphones** from getting loud when the mic opens. Opening the mic switches \
@@ -93,7 +97,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     }
                 }
                 if tick == 70 { hud.show(.finishing) }
-                if tick == 78 { hud.showReply(prompt: prompt) }
+                if tick == 78 { hud.showReply(prompt: prompt, provider: provider) }
                 if tick == 100 { hud.replyTool("Read") }
                 if tick >= 120, tick - 120 < chunks.count { hud.appendReply(String(chunks[tick - 120])) }
                 if tick == 120 + chunks.count { hud.finishReply(error: nil) }
@@ -112,7 +116,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     }
                 }
                 if tick == f + 60 { hud.followUpLive(false) }
-                if tick == f + 66 { hud.showReply(prompt: followUp) }
+                if tick == f + 66 { hud.showReply(prompt: followUp, provider: provider) }
                 if tick >= f + 90, tick - f - 90 < chunks2.count { hud.appendReply(String(chunks2[tick - f - 90])) }
                 if tick == f + 90 + chunks2.count { hud.finishReply(error: nil) }
                 if tick == f + 90 + chunks2.count + 160 { hud.hide() }

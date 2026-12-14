@@ -8,7 +8,7 @@ final class StatusMenu: NSObject, NSMenuDelegate {
     private let permissions: Permissions
     private let controller: DictationController
     private let fnMonitor: FnKeyMonitor
-    private lazy var settings = SettingsWindow(agent: controller.agent) { [weak self] in self?.controller.previewIsland() }
+    private lazy var settings = SettingsWindow(agents: controller.agents) { [weak self] in self?.controller.previewIsland() }
 
     init(permissions: Permissions, controller: DictationController, fnMonitor: FnKeyMonitor) {
         self.permissions = permissions
@@ -38,6 +38,9 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         let missing = permissions.missing
         let ready = missing.isEmpty && fnMonitor.isRunning
         menu.addItem(disabled(ready ? "Hold fn to dictate" : "OpenSpeak needs permissions"))
+        if ready {
+            menu.addItem(disabled("Double-press fn to ask \(Provider.current.name) · triple-press to switch"))
+        }
 
         menu.addItem(disabled(controller.engine.statusDescription))
 

@@ -4,18 +4,18 @@ import SwiftUI
 /// The Settings window, opened from the menu bar icon.
 @MainActor
 final class SettingsWindow {
-    private let agent: ClaudeAgent
+    private let agents: [Provider: Agent]
     private let previewIsland: () -> Void
     private var window: NSWindow?
 
-    init(agent: ClaudeAgent, previewIsland: @escaping () -> Void) {
-        self.agent = agent
+    init(agents: [Provider: Agent], previewIsland: @escaping () -> Void) {
+        self.agents = agents
         self.previewIsland = previewIsland
     }
 
     func show() {
-        // Fresh content each time, so it reflects the current thread.
-        let content = NSHostingController(rootView: SettingsView(agent: agent, previewIsland: previewIsland))
+        // Fresh content each time, so it reflects the current threads.
+        let content = NSHostingController(rootView: SettingsView(agents: agents, previewIsland: previewIsland))
         if let window, window.isVisible {
             window.contentViewController = content
         } else {
@@ -39,16 +39,28 @@ final class SettingsWindow {
 }
 
 private struct SettingsView: View {
-    let agent: ClaudeAgent
+    let agents: [Provider: Agent]
     let previewIsland: () -> Void
     @AppStorage(IslandPosition.key) private var position: IslandPosition = .bottom
+    @AppStorage(Provider.key) private var provider: Provider = .claude
     @AppStorage(CallVolumeGuard.scaleKey) private var callScale = CallVolumeGuard.defaultScale
-    @AppStorage(ClaudeAgent.ThreadMode.key) private var mode: ClaudeAgent.ThreadMode = .recent
-    @AppStorage(ClaudeAgent.ReplyRecall.key) private var recall: ClaudeAgent.ReplyRecall = .never
-    @State private var threadCleared = false
+    @AppStorage(ThreadMode.key) private var mode: ThreadMode = .recent
+    @AppStorage(ReplyRecall.key) private var recall: ReplyRecall = .never
+    @State private var cleared: Set<Provider> = []
 
     var body: some View {
         Form {
+            Section {
+                Picker("Ask", selection: $provider) {
+                    ForEach(Provider.allCases) { Text($0.name).tag($0) }
+                }
+                .pickerStyle(.segmented)
+            } header: {
+                Text("Prompts")
+            } footer: {
+                footnote("Double-press fn to ask, and triple-press to switch. Claude runs in Claude Code and turns the island orange; Muse is Muse Ember 1.1 in OpenCode and turns it blue. Each keeps its own threads.")
+            }
+
             Section {
                 Picker("Position on screen", selection: $position) {
                     ForEach(IslandPosition.allCases) { Text($0.title).tag($0) }
@@ -60,10 +72,7 @@ private struct SettingsView: View {
             } header: {
                 Text("Island")
             } footer: {
-                Text("Where the pill and Claude's reply card appear. They grow away from the edges they're placed against.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                footnote("Where the pill and reply cards appear. They grow away from the edges they're placed against.")
             }
 
             Section {
@@ -80,55 +89,48 @@ private struct SettingsView: View {
             } header: {
                 Text("Bluetooth headphones")
             } footer: {
-                Text("Headphones like AirPods switch to call mode while their mic is on, which plays louder at the same volume. This sets that volume relative to what you were listening at.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                footnote("Headphones like AirPods switch to call mode while their mic is on, which plays louder at the same volume. This sets that volume relative to what you were listening at.")
             }
 
             Section {
-                Picker("Claude threads", selection: $mode) {
-                    Text("Always continue the same thread").tag(ClaudeAgent.ThreadMode.always)
-                    Text("Continue if used in the last 10 minutes").tag(ClaudeAgent.ThreadMode.recent)
-                    Text("Start a new thread every time").tag(ClaudeAgent.ThreadMode.never)
+                Picker("Threads", selection: $mode) {
+                    Text("Always continue the same thread").tag(ThreadMode.always)
+                    Text("Continue if used in the last 10 minutes").tag(ThreadMode.recent)
+                    Text("Start a new thread every time").tag(ThreadMode.never)
                 }
                 .pickerStyle(.radioGroup)
             } footer: {
-                Text(explanation)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                footnote(explanation)
             }
 
             Section {
                 Picker("Reply card", selection: $recall) {
-                    Text("Just the waveform and transcript").tag(ClaudeAgent.ReplyRecall.never)
-                    Text("Last reply if Claude was used in the last 10 minutes").tag(ClaudeAgent.ReplyRecall.recent)
-                    Text("Always the last reply").tag(ClaudeAgent.ReplyRecall.always)
+                    Text("Just the waveform and transcript").tag(ReplyRecall.never)
+                    Text("Last reply if it was in the last 10 minutes").tag(ReplyRecall.recent)
+                    Text("Always the last reply").tag(ReplyRecall.always)
                         // A card shouldn't outlive its thread.
                         .selectionDisabled(mode == .recent)
                 }
                 .pickerStyle(.radioGroup)
                 .disabled(mode == .never)
             } footer: {
-                Text(mode == .never
-                     ? "Not available while every prompt starts a new thread."
-                     : mode == .recent
-                        ? "What you see when you double-press fn: the pill, or your last reply card so you can answer it. Showing it always needs threads that always continue."
-                        : "What you see when you double-press fn: the pill, or your last reply card so you can answer it. Threads follow the setting above.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                footnote(mode == .never
+                         ? "Not available while every prompt starts a new thread."
+                         : mode == .recent
+                            ? "What you see when you double-press fn: the pill, or the selected provider's last reply card so you can answer it. Showing it always needs threads that always continue."
+                            : "What you see when you double-press fn: the pill, or the selected provider's last reply card so you can answer it. Threads follow the setting above.")
             }
 
             if mode != .never {
                 Section {
-                    LabeledContent("Current thread") {
-                        Button(threadCleared ? "Next prompt starts fresh" : "Start a New Thread") {
-                            agent.resetThread()
-                            threadCleared = true
+                    ForEach(Provider.allCases) { provider in
+                        LabeledContent("\(provider.name) thread") {
+                            Button(cleared.contains(provider) ? "Next prompt starts fresh" : "Start a New Thread") {
+                                agents[provider]?.resetThread()
+                                cleared.insert(provider)
+                            }
+                            .disabled(cleared.contains(provider))
                         }
-                        .disabled(threadCleared)
                     }
                 }
             }
@@ -137,17 +139,24 @@ private struct SettingsView: View {
         .frame(width: 440)
         .fixedSize()
         .onChange(of: mode) {
-            threadCleared = false
+            cleared = []
             if mode == .recent, recall == .always { recall = .recent }
         }
+    }
+
+    private func footnote(_ text: String) -> some View {
+        Text(text)
+            .font(.callout)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
     }
 
     private var explanation: String {
         switch mode {
         case .always:
-            "Every prompt goes to one thread, even across restarts, so context keeps building. Once it passes 256k tokens, it's compacted after you've been quiet for 20 minutes."
+            "Every prompt to a provider goes to its one thread, even across restarts, so context keeps building. Once a thread passes 256k tokens, it's compacted after you've been quiet for 20 minutes."
         case .recent:
-            "A prompt within 10 minutes of the last exchange continues that thread; after a longer pause, a new thread starts."
+            "A prompt within 10 minutes of that provider's last exchange continues its thread; after a longer pause, a new thread starts."
         case .never:
             "Each prompt starts a new thread with no memory of earlier ones."
         }

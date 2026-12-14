@@ -4,7 +4,7 @@ Hold **fn** anywhere on macOS, speak, and let go: the text is typed wherever you
 
 <p align="center"><img src="docs/dictation.png" width="520" alt="The dictation pill: live waveform with words appearing as you speak"></p>
 
-<p align="center"><img src="docs/ask-claude.png" width="520" alt="Ask Claude: a spoken question and Claude's streamed answer in the reply card"></p>
+<p align="center"><img src="docs/ask-claude.png" width="520" alt="Asking Claude: a spoken question and the streamed answer in the reply card"></p>
 
 A small pill at the bottom of the screen shows what's happening:
 
@@ -21,15 +21,23 @@ With Bluetooth headphones (AirPods, …) the mic switches them into call mode, w
 
 Pressing another key while holding fn (fn+arrow, fn+F-keys, etc.) cancels dictation, so fn shortcuts still work. A tap shorter than 0.3 s with no speech is ignored.
 
-## Ask Claude
+## Ask Claude or Muse
 
-Tap **fn**, then press and hold it again within 0.4 s: the waveform turns Claude orange. What you say goes to Claude Code instead of being typed. When you let go, the island opens into a card with your question and Claude's answer streaming in.
+Tap **fn**, then press and hold it again within 0.4 s: what you say goes to an AI provider instead of being typed. When you let go, the island opens into a card with your question and the answer streaming in. There are two providers, each with its own color:
 
-- It runs the `claude` CLI headless in `~/workspace` with permissions bypassed (`--permission-mode bypassPermissions`), so it can write and edit files and run commands anywhere you can, without asking. It's told to ask instead of acting when a request that would change things looks misheard.
-- **Settings…** in the menu bar menu (⌘,) chooses how prompts are grouped into threads: always continue one thread (kept across restarts; Claude Code compacts it when it gets long), continue only if the last exchange was within 10 minutes (the default), or start a new thread every time. It also has a button to start a fresh thread. A second setting, **Reply card**, chooses what a double press shows: the waveform pill, or your last reply card (only if Claude answered in the last 10 minutes, or always, which needs threads that always continue) so you can read it while you answer. It only affects what's on screen, and is unavailable while every prompt starts a new thread. Threads are ordinary Claude Code sessions; `claude --resume` from `~/workspace` lists them.
-- With threads that always continue, a thread whose context passes 256k tokens is compacted (`/compact`) once you've been quiet for 20 minutes, never in the middle of a back-and-forth. That's still inside the hour Claude Code keeps the thread in its prompt cache, so the summary is cheap and your next prompt starts from it instead of the whole history. Asking something while it's compacting stops the compaction (the thread is left as it was) and it's retried after the next quiet spell. If the cache has already gone cold (the Mac slept, say), it's skipped. Both numbers can be changed: `defaults write com.samiareski.openspeak claudeCompactAbove -int 200000` and `… claudeCompactIdleSeconds -float 900`.
+| Provider | Color | Runs |
+| --- | --- | --- |
+| Claude | orange | the `claude` CLI (Claude Code) |
+| Muse | blue | Muse Ember 1.1 through the `opencode` CLI (`opencode/muse-ember-1.1-free`) |
+
+- **Triple-press fn** to switch between them; the choice sticks (it's also in Settings, and the menu bar menu says which is selected). Everything else works the same for both: threads, follow-ups, reply cards, compaction. Each keeps its own threads, so they never see each other's conversations.
+- If OpenCode Zen's endpoint fails, Muse asks again through OpenRouter (`openrouter/meta/muse-ember-1.1:free`) and stays on OpenRouter for the next 10 minutes before trying Zen again; the card says "Trying OpenRouter" while it switches. This needs `OPENROUTER_API_KEY`, in OpenSpeak's environment or set with `launchctl setenv`. If OpenRouter fails five times before answering, the card shows the error.
+- **Double-click fn** (two quick taps) to open a prompt that stays open. It listens hands-free, or **start typing** and the mic turns off, so speech and typing never mix (words already heard stay, to edit). **Return** (or fn) sends it, **Escape** closes it; Backspace, ⌥Backspace, ⌘Backspace and ⌘V work. While it's open, keys go to the prompt, not the app you're in. It closes by itself after 12 s with nothing said or typed.
+- Both run headless in `~/workspace` with permissions bypassed (`--permission-mode bypassPermissions` for Claude, `--auto` for OpenCode), so they can write and edit files and run commands anywhere you can, without asking. They're told to ask instead of acting when a request that would change things looks misheard.
+- **Settings…** in the menu bar menu (⌘,) chooses how prompts are grouped into threads, for both providers: always continue one thread (kept across restarts), continue only if the last exchange was within 10 minutes (the default), or start a new thread every time. It also has a button per provider to start a fresh thread. A second setting, **Reply card**, chooses what a double press shows: the waveform pill, or the selected provider's last reply card (only if it answered in the last 10 minutes, or always, which needs threads that always continue) so you can read it while you answer. It only affects what's on screen, and is unavailable while every prompt starts a new thread. Threads are ordinary sessions: `claude --resume` or `opencode` from `~/workspace` lists them.
+- With threads that always continue, a thread whose context passes 256k tokens is compacted once you've been quiet for 20 minutes, never in the middle of a back-and-forth (Claude with `/compact`; Muse through OpenCode's local server, started for a moment). That's still inside the hour the provider keeps the thread in its prompt cache, so the summary is cheap and your next prompt starts from it instead of the whole history. Asking something while it's compacting stops the compaction (the thread is left as it was) and it's retried after the next quiet spell. If the cache has already gone cold (the Mac slept, say), it's skipped. Both numbers can be changed: `defaults write com.samiareski.openspeak claudeCompactAbove -int 200000` and `… claudeCompactIdleSeconds -float 900`.
 - A quick tap of fn opens macOS's emoji picker by default. To stop that, set System Settings › Keyboard › "Press 🌐 key to" to "Do Nothing".
-- To answer Claude while its card is open, double-press again. The card stays put: its top line shows a small waveform and your words as you speak, so Claude's questions stay readable. When you let go, the old answer dims until the new one streams in.
+- To answer while a card is open, double-press again (hold to speak, or double-click to speak or type). The card stays put: its top line shows a small waveform and your words, so questions in the answer stay readable. When you send, the old answer dims until the new one streams in. Switching provider over a card swaps it for the pill, since that card belongs to the other provider's thread.
 - Hover over the card to scroll it and keep it open. Click it, or tap fn, to dismiss it (a tap closes it after a 0.4 s pause, in case a second press follows). Otherwise it folds away by itself after enough time to read it.
 
 ## Build & install
@@ -59,7 +67,7 @@ On first launch, allow **Microphone**, **Speech Recognition**, and **Accessibili
 - `TextInserter`: pastes with ⌘V, then restores your previous clipboard.
 - `HUD`: non-activating, click-through panel, so focus never leaves the app you're typing in.
 
-`OpenSpeak --hud-demo` plays the pill through its states with fake audio, for design work.
+`OpenSpeak --hud-demo` plays the pill through its states with fake audio, for design work; `--hud-demo-claude` plays a prompt exchange (add `--muse` for Muse's colors, `--long` for a reply that overflows the card).
 
 ## Possible next steps
 
