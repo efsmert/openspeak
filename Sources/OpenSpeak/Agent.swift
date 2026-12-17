@@ -110,7 +110,13 @@ final class Agent {
 
     let provider: Provider
 
-    static let workspace = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("workspace")
+    /// ~/workspace, created on first use so a fresh Mac doesn't fail with
+    /// "The file workspace doesn't exist".
+    static let workspace: URL = {
+        let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("workspace")
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }()
     /// How long a thread stays open for follow-ups.
     static let threadWindow: TimeInterval = 10 * 60
     /// Posted when the user starts a new thread from Settings; the object is
