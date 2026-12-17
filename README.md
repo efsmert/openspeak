@@ -39,8 +39,17 @@ Tap **fn**, then press and hold it again within 0.4 s: what you say goes to an A
 - A quick tap of fn opens macOS's emoji picker by default. To stop that, set System Settings › Keyboard › "Press 🌐 key to" to "Do Nothing".
 - To answer while a card is open, double-press again (hold to speak, or double-click to speak or type). The card stays put: its top line shows a small waveform and your words, so questions in the answer stay readable. When you send, the old answer dims until the new one streams in. Switching provider over a card swaps it for the pill, since that card belongs to the other provider's thread.
 - Hover over the card to scroll it and keep it open. Click it, or tap fn, to dismiss it (a tap closes it after a 0.4 s pause, in case a second press follows). Otherwise it folds away by itself after enough time to read it.
+- Dismissing the card doesn't stop the reply: it keeps working in the background, and the card comes back by itself when the answer is done (unless the island is busy with something else). Double-press fn while it's still working to bring back its live card and listen for a follow-up; a follow-up sent before it finishes interrupts it. Claude and Muse can each be working on a reply at the same time.
 
 ## Build & install
+
+No Xcode? Install the latest prebuilt app (macOS 26+) with one line:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/efsmert/openspeak/master/scripts/install-remote.sh | bash
+```
+
+To build it yourself:
 
 Requires macOS 26+ and Xcode (or Xcode-beta) in /Applications. SpeechAnalyzer needs the macOS 26+ SDK, which the standalone Command Line Tools don't have. The build script points `DEVELOPER_DIR` at Xcode by itself; `xcode-select` is left alone.
 

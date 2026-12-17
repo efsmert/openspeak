@@ -98,9 +98,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 if tick == 70 { hud.show(.finishing) }
                 if tick == 78 { hud.showReply(prompt: prompt, provider: provider) }
-                if tick == 100 { hud.replyTool("Read") }
-                if tick >= 120, tick - 120 < chunks.count { hud.appendReply(String(chunks[tick - 120])) }
-                if tick == 120 + chunks.count { hud.finishReply(error: nil) }
+                if tick == 100 { hud.replyTool("Read", provider: provider) }
+                if tick >= 120, tick - 120 < chunks.count { hud.appendReply(String(chunks[tick - 120]), provider: provider) }
+                if tick == 120 + chunks.count { hud.finishReply(error: nil, provider: provider) }
                 // A follow-up spoken over the open card.
                 let f = 120 + chunks.count + 40
                 if tick == f { hud.beginFollowUp() }
@@ -117,8 +117,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 if tick == f + 60 { hud.followUpLive(false) }
                 if tick == f + 66 { hud.showReply(prompt: followUp, provider: provider) }
-                if tick >= f + 90, tick - f - 90 < chunks2.count { hud.appendReply(String(chunks2[tick - f - 90])) }
-                if tick == f + 90 + chunks2.count { hud.finishReply(error: nil) }
+                if tick >= f + 90, tick - f - 90 < chunks2.count { hud.appendReply(String(chunks2[tick - f - 90]), provider: provider) }
+                if tick == f + 90 + chunks2.count { hud.finishReply(error: nil, provider: provider) }
                 if tick == f + 90 + chunks2.count + 160 { hud.hide() }
                 if tick == f + 90 + chunks2.count + 190 { timer.invalidate(); NSApp.terminate(nil) }
             }

@@ -387,15 +387,15 @@ final class DictationController {
     private func ask(_ prompt: String) {
         let provider = provider
         guard let agent = agents[provider] else { return }
-        // Only one reply at a time on screen: stop the other provider's.
-        agents[provider.other]?.cancel()
+        // The reply keeps going if its card is hidden (fn tap, click, or the
+        // other provider's card), and comes back when it's done.
         hud.showReply(prompt: prompt, provider: provider)
         agent.ask(prompt) { [weak self] event in
             guard let self else { return }
             switch event {
-            case .text(let text): self.hud.appendReply(text)
-            case .tool(let name): self.hud.replyTool(name)
-            case .done(let error): self.hud.finishReply(error: error)
+            case .text(let text): self.hud.appendReply(text, provider: provider)
+            case .tool(let name): self.hud.replyTool(name, provider: provider)
+            case .done(let error): self.hud.finishReply(error: error, provider: provider)
             }
         }
     }

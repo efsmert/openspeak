@@ -188,6 +188,9 @@ final class HUDController {
     private var hoverTimer: Timer?
     /// When a finished reply folds away by itself (pushed back while hovered).
     private var replyDeadline: Date?
+    /// Each provider's latest reply, kept up to date while its card is
+    /// hidden: hiding a card doesn't stop the reply.
+    private var replies: [Provider: HUDModel.Reply] = [:]
 
     /// Room for the tallest reply; everything outside the island is clear
     /// and click-through.
@@ -318,9 +321,14 @@ final class HUDController {
         [keys.prompt, keys.text, keys.at].forEach(UserDefaults.standard.removeObject)
     }
 
-    /// Opens the provider's last reply card, listening for a follow-up, if
-    /// `recall` allows it and there is one. Returns false to show the pill.
+    /// Opens the provider's reply card, listening for a follow-up: one still
+    /// coming in (always), or the last one if `recall` allows it. Returns
+    /// false to show the pill.
     func reopenLastReply(_ recall: ReplyRecall, provider: Provider) -> Bool {
+        if let live = replies[provider], !live.done {
+            present(live, listening: true)
+            return true
+        }
         let defaults = UserDefaults.standard
         let keys = Self.lastReplyKeys(provider)
         guard recall != .never,
@@ -329,6 +337,15 @@ final class HUDController {
         let age = Date().timeIntervalSince1970 - defaults.double(forKey: keys.at)
         if recall == .recent, age > Agent.threadWindow { return false }
 
+        var reply = HUDModel.Reply(provider: provider, prompt: prompt, text: text)
+        reply.status = nil
+        reply.done = true
+        present(reply, listening: true)
+        return true
+    }
+
+    /// Opens the island straight into a reply card.
+    private func present(_ reply: HUDModel.Reply, listening: Bool) {
         hideToken += 1
         replyDeadline = nil
         if !panel.isVisible {
@@ -338,17 +355,14 @@ final class HUDController {
         }
         model.clearTranscript()
         model.phase = .starting
-        var reply = HUDModel.Reply(provider: provider, prompt: prompt, text: text)
-        reply.status = nil
-        reply.done = true
         withAnimation(IslandMotion.expand) {
             model.stage = .expanded
-            model.accent = provider
+            model.accent = reply.provider
             model.reply = reply
-            model.replyListening = true
+            model.replyListening = listening
         }
         startHoverTracking()
-        return true
+        if reply.done, !listening { scheduleReplyDismissal(reply) }
     }
 
     // MARK: Follow-ups over an open card
@@ -397,6 +411,7 @@ final class HUDController {
                 model.replyListening = false
                 model.reply = reply
             }
+            replies[provider] = reply
             startHoverTracking()
             return
         }
@@ -411,38 +426,58 @@ final class HUDController {
             model.replyListening = false
             model.reply = HUDModel.Reply(provider: provider, prompt: prompt)
         }
+        replies[provider] = model.reply
         startHoverTracking()
     }
 
-    func appendReply(_ text: String) {
-        guard model.reply != nil else { return }
-        withAnimation(IslandMotion.resize) {
-            if model.reply?.stale == true {
-                model.reply?.text = ""
-                model.reply?.stale = false
+    /// The provider's card is the one on screen.
+    private func showing(_ provider: Provider) -> Bool {
+        panel.isVisible && model.stage != .hidden && model.reply?.provider == provider
+    }
+
+    /// Changes the provider's latest reply, and its card if it's on screen.
+    private func updateReply(_ provider: Provider, _ animation: Animation, _ change: (inout HUDModel.Reply) -> Void) {
+        guard var reply = replies[provider] else { return }
+        change(&reply)
+        replies[provider] = reply
+        if showing(provider) { withAnimation(animation) { model.reply = reply } }
+    }
+
+    func appendReply(_ text: String, provider: Provider) {
+        updateReply(provider, IslandMotion.resize) { reply in
+            if reply.stale {
+                reply.text = ""
+                reply.stale = false
             }
-            model.reply?.text += text
-            model.reply?.status = nil
+            reply.text += text
+            reply.status = nil
         }
     }
 
-    func replyTool(_ name: String) {
-        guard model.reply != nil else { return }
-        withAnimation(.easeOut(duration: 0.2)) { model.reply?.status = Self.describe(tool: name) }
+    func replyTool(_ name: String, provider: Provider) {
+        updateReply(provider, .easeOut(duration: 0.2)) { $0.status = Self.describe(tool: name) }
     }
 
-    func finishReply(error: String?) {
-        guard var reply = model.reply else { return }
-        reply.done = true
-        reply.status = nil
-        if let error, reply.text.isEmpty || reply.stale {
-            reply.text = error
-            reply.failed = true
+    func finishReply(error: String?, provider: Provider) {
+        let visible = showing(provider)
+        updateReply(provider, IslandMotion.resize) { reply in
+            reply.done = true
+            reply.status = nil
+            if let error, reply.text.isEmpty || reply.stale {
+                reply.text = error
+                reply.failed = true
+            }
+            reply.stale = false
         }
-        reply.stale = false
-        withAnimation(IslandMotion.resize) { model.reply = reply }
+        guard let reply = replies[provider] else { return }
         rememberReply(reply)
-        if !model.replyListening { scheduleReplyDismissal(reply) }
+        if visible {
+            if !model.replyListening { scheduleReplyDismissal(reply) }
+        } else if !panel.isVisible {
+            // It finished while hidden: bring it back to be read. (With the
+            // island in use for something else, it waits for a double press.)
+            present(reply, listening: false)
+        }
     }
 
     /// Leave time to read it, about 3.5 words a second.
