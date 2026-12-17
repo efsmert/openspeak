@@ -274,7 +274,7 @@ final class Agent {
         process.executableURL = URL(fileURLWithPath: cli)
         process.arguments = arguments(prompt, resume: resume, route: route)
         process.currentDirectoryURL = Self.workspace
-        process.environment = Self.environment
+        process.environment = Self.environment(for: cli)
         process.standardInput = FileHandle.nullDevice
 
         let output = Pipe()
@@ -462,7 +462,7 @@ final class Agent {
         process.arguments = ["-p", "/compact \(Self.compactFocus)", "--resume", thread,
                              "--output-format", "stream-json", "--verbose"]
         process.currentDirectoryURL = Self.workspace
-        process.environment = Self.environment
+        process.environment = Self.environment(for: cli)
         process.standardInput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
         let output = Pipe()
@@ -502,7 +502,7 @@ final class Agent {
         process.executableURL = URL(fileURLWithPath: cli)
         process.arguments = ["serve", "--hostname", "127.0.0.1", "--port", String(port)]
         process.currentDirectoryURL = Self.workspace
-        var environment = Self.environment
+        var environment = Self.environment(for: cli)
         environment["OPENCODE_SERVER_PASSWORD"] = password
         process.environment = environment
         process.standardInput = FileHandle.nullDevice
@@ -581,14 +581,48 @@ final class Agent {
 
     // MARK: - Environment
 
+    /// Looked up on every ask, so a CLI installed after launch is found
+    /// without restarting OpenSpeak.
     private static func executable(_ name: String) -> String? {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
-        return ["/opt/homebrew/bin/\(name)", "\(home)/.local/bin/\(name)", "/usr/local/bin/\(name)"]
-            .first { FileManager.default.isExecutableFile(atPath: $0) }
+        let known = ["/opt/homebrew/bin/\(name)", "\(home)/.local/bin/\(name)", "/usr/local/bin/\(name)",
+                     "\(home)/.claude/local/\(name)", "\(home)/.npm-global/bin/\(name)",
+                     "\(home)/.bun/bin/\(name)", "\(home)/.opencode/bin/\(name)"]
+        if let path = known.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) {
+            return path
+        }
+        return loginShellLookup(name)
     }
 
-    private static let claudePath = executable("claude")
-    private static let opencodePath = executable("opencode")
+    /// Last resort: ask the user's login shell, which knows nvm/asdf/etc. PATHs.
+    private static func loginShellLookup(_ name: String) -> String? {
+        let shell = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: shell)
+        process.arguments = ["-ilc", "command -v \(name)"]
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+        process.standardInput = FileHandle.nullDevice
+        do { try process.run() } catch { return nil }
+        let deadline = Date().addingTimeInterval(3)
+        while process.isRunning, Date() < deadline { usleep(20_000) }
+        if process.isRunning { process.terminate(); return nil }
+        let output = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        let path = output.split(separator: "\n").last.map { String($0).trimmingCharacters(in: .whitespaces) } ?? ""
+        return path.hasPrefix("/") && FileManager.default.isExecutableFile(atPath: path) ? path : nil
+    }
+
+    private static var claudePath: String? { executable("claude") }
+    private static var opencodePath: String? { executable("opencode") }
+
+    /// The CLI's own folder goes first on PATH, so a node-based install finds its node.
+    private static func environment(for cli: String) -> [String: String] {
+        var env = environment
+        let dir = (cli as NSString).deletingLastPathComponent
+        env["PATH"] = dir + ":" + (env["PATH"] ?? "")
+        return env
+    }
 
     /// Launch agents get a bare PATH; give the CLIs' tools the usual one.
     private static let environment: [String: String] = {
