@@ -48,7 +48,16 @@ cat > "$AGENT" <<EOF
 EOF
 launchctl bootstrap "$DOMAIN" "$AGENT"
 
+# Claude replies need the Claude Code CLI (the desktop app doesn't include it).
+if ! command -v claude >/dev/null 2>&1 && [[ ! -x "$HOME/.local/bin/claude" ]]; then
+  echo "Installing Claude Code (needed for Claude replies)..."
+  curl -fsSL https://claude.ai/install.sh | bash || echo "Claude Code install failed; dictation still works."
+fi
+
 echo
 echo "OpenSpeak is installed and running (it starts at login)."
+if [[ -x "$HOME/.local/bin/claude" ]] || command -v claude >/dev/null 2>&1; then
+  echo "For Claude replies, log in to Claude Code once: run  ~/.local/bin/claude  (or claude) and follow the login."
+fi
 echo "Allow the Microphone, Speech Recognition, Accessibility and Input Monitoring prompts."
 echo "Then hold fn and talk. Tip: System Settings > Keyboard > \"Press 🌐 key to\" > Do Nothing."
